@@ -1,6 +1,8 @@
 import uuid
 import secrets
 import io
+import time
+from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Depends, UploadFile, File
@@ -9,7 +11,7 @@ from passlib.context import CryptContext
 import pandas as pd
 
 from app.auth.dependencies import require_role
-from app.database import get_sqlserver_conn, get_mysql_conn
+from app.database import get_conn, get_mongo_db
 from app.services.email import send_password_reset_email
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -32,13 +34,14 @@ class ProductoIn(BaseModel):
     tipo: str
     unidad_medida: str
     precio_venta: float
+    stock_minimo: Optional[float] = None
 
 
-# ─── Usuarios ─────────────────────────────────────────────────────────────────
+# ─── Usuarios — siempre SQL Server (fuente de verdad de auth) ─────────────────
 
 @router.get("/usuarios")
 def listar_usuarios(payload=Depends(require_role(*ROLE_ADMIN))):
-    with get_sqlserver_conn() as db:
+    with get_conn("sqlserver") as db:
         cursor = db.cursor()
         cursor.execute("""
             SELECT u.id, u.nombre, u.apellido, u.correo, u.rol_id,
@@ -56,15 +59,11 @@ def crear_usuario(data: UsuarioIn, payload=Depends(require_role(*ROLE_ADMIN))):
     pwd = data.password or secrets.token_urlsafe(10)
     hashed = pwd_ctx.hash(pwd)
     must_change = 1 if not data.password else 0
-
-    with get_sqlserver_conn() as db:
+    with get_conn("sqlserver") as db:
         cursor = db.cursor()
-        cursor.execute(
-            "SELECT id FROM usuarios WHERE correo=?", (data.correo,)
-        )
+        cursor.execute("SELECT id FROM usuarios WHERE correo=?", (data.correo,))
         if cursor.fetchone():
             raise HTTPException(409, "El correo ya está registrado")
-
         cursor.execute("""
             INSERT INTO usuarios (id, nombre, apellido, correo, password_hash, rol_id,
                                   must_change_pwd, created_by)
@@ -72,13 +71,12 @@ def crear_usuario(data: UsuarioIn, payload=Depends(require_role(*ROLE_ADMIN))):
         """, (uid, data.nombre, data.apellido, data.correo, hashed,
               data.rol_id, must_change, payload["sub"]))
         db.commit()
-
     return {"id": uid, "correo": data.correo, "temp_password": pwd if must_change else None}
 
 
 @router.patch("/usuarios/{uid}")
 def editar_usuario(uid: str, data: UsuarioIn, payload=Depends(require_role(*ROLE_ADMIN))):
-    with get_sqlserver_conn() as db:
+    with get_conn("sqlserver") as db:
         cursor = db.cursor()
         cursor.execute("""
             UPDATE usuarios SET nombre=?, apellido=?, correo=?, rol_id=?, updated_at=GETDATE()
@@ -94,7 +92,7 @@ def editar_usuario(uid: str, data: UsuarioIn, payload=Depends(require_role(*ROLE
 def desactivar_usuario(uid: str, payload=Depends(require_role(*ROLE_ADMIN))):
     if uid == payload["sub"]:
         raise HTTPException(400, "No podés desactivar tu propia cuenta")
-    with get_sqlserver_conn() as db:
+    with get_conn("sqlserver") as db:
         cursor = db.cursor()
         cursor.execute("UPDATE usuarios SET is_active=0 WHERE id=?", (uid,))
         if cursor.rowcount == 0:
@@ -107,8 +105,7 @@ def desactivar_usuario(uid: str, payload=Depends(require_role(*ROLE_ADMIN))):
 async def reset_password(uid: str, payload=Depends(require_role(*ROLE_ADMIN))):
     temp_pwd = secrets.token_urlsafe(10)
     hashed = pwd_ctx.hash(temp_pwd)
-
-    with get_sqlserver_conn() as db:
+    with get_conn("sqlserver") as db:
         cursor = db.cursor()
         cursor.execute("SELECT correo, nombre FROM usuarios WHERE id=?", (uid,))
         user = cursor.fetchone()
@@ -119,7 +116,6 @@ async def reset_password(uid: str, payload=Depends(require_role(*ROLE_ADMIN))):
             (hashed, uid),
         )
         db.commit()
-
     await send_password_reset_email(user.correo, user.nombre, temp_pwd)
     return {"message": f"Contraseña temporal enviada a {user.correo}"}
 
@@ -128,17 +124,27 @@ async def reset_password(uid: str, payload=Depends(require_role(*ROLE_ADMIN))):
 
 @router.get("/productos")
 def listar_productos(payload=Depends(require_role(*ROLE_ADMIN))):
-    with get_sqlserver_conn() as db:
+    db_choice = payload.get("db", "sqlserver")
+    if db_choice == "mongo":
+        mdb = get_mongo_db()
+        docs = list(mdb.productos.find({}).sort("nombre", 1))
+        for d in docs:
+            d["id"] = str(d.pop("_id"))
+            d["precio_costo"] = round(d.get("precio_venta", 0) * 0.85, 2)
+        return docs
+    with get_conn(db_choice) as db:
         cursor = db.cursor()
         cursor.execute(
-            "SELECT id, codigo, nombre, tipo, unidad_medida, precio_venta, is_active "
-            "FROM productos ORDER BY nombre"
+            "SELECT id, codigo, nombre, tipo, unidad_medida, precio_venta, "
+            "stock_actual, stock_minimo, is_active FROM productos ORDER BY nombre"
         )
         cols = [c[0] for c in cursor.description]
         rows = []
         for row in cursor.fetchall():
             r = dict(zip(cols, row))
-            r["precio_costo"] = round(r["precio_venta"] * 0.85, 2)
+            r["precio_costo"] = round(float(r["precio_venta"]) * 0.85, 2)
+            r["stock_actual"] = float(r["stock_actual"]) if r["stock_actual"] is not None else None
+            r["stock_minimo"] = float(r["stock_minimo"]) if r["stock_minimo"] is not None else None
             rows.append(r)
         return rows
 
@@ -146,27 +152,51 @@ def listar_productos(payload=Depends(require_role(*ROLE_ADMIN))):
 @router.post("/productos", status_code=201)
 def crear_producto(data: ProductoIn, payload=Depends(require_role(*ROLE_ADMIN))):
     pid = str(uuid.uuid4())
-    with get_sqlserver_conn() as db:
+    db_choice = payload.get("db", "sqlserver")
+    if db_choice == "mongo":
+        mdb = get_mongo_db()
+        mdb.productos.insert_one({
+            "_id": pid, "codigo": data.codigo, "nombre": data.nombre,
+            "descripcion": data.descripcion, "tipo": data.tipo,
+            "unidad_medida": data.unidad_medida, "precio_venta": data.precio_venta,
+            "stock_actual": None, "stock_minimo": data.stock_minimo,
+            "created_by": payload["sub"], "created_at": datetime.utcnow(), "is_active": True,
+        })
+        return {"id": pid, "nombre": data.nombre}
+    with get_conn(db_choice) as db:
         cursor = db.cursor()
         cursor.execute("""
-            INSERT INTO productos (id, codigo, nombre, descripcion, tipo, unidad_medida, precio_venta, created_by)
-            VALUES (?,?,?,?,?,?,?,?)
+            INSERT INTO productos (id, codigo, nombre, descripcion, tipo, unidad_medida, precio_venta, stock_minimo, created_by)
+            VALUES (?,?,?,?,?,?,?,?,?)
         """, (pid, data.codigo, data.nombre, data.descripcion, data.tipo,
-              data.unidad_medida, data.precio_venta, payload["sub"]))
+              data.unidad_medida, data.precio_venta, data.stock_minimo, payload["sub"]))
         db.commit()
     return {"id": pid, "nombre": data.nombre}
 
 
 @router.patch("/productos/{pid}")
 def editar_producto(pid: str, data: ProductoIn, payload=Depends(require_role(*ROLE_ADMIN))):
-    with get_sqlserver_conn() as db:
+    db_choice = payload.get("db", "sqlserver")
+    if db_choice == "mongo":
+        mdb = get_mongo_db()
+        result = mdb.productos.update_one(
+            {"_id": pid},
+            {"$set": {"codigo": data.codigo, "nombre": data.nombre,
+                      "descripcion": data.descripcion, "tipo": data.tipo,
+                      "unidad_medida": data.unidad_medida, "precio_venta": data.precio_venta,
+                      "stock_minimo": data.stock_minimo, "updated_at": datetime.utcnow()}},
+        )
+        if result.matched_count == 0:
+            raise HTTPException(404, "Producto no encontrado")
+        return {"message": "Producto actualizado"}
+    with get_conn(db_choice) as db:
         cursor = db.cursor()
         cursor.execute("""
             UPDATE productos SET codigo=?, nombre=?, descripcion=?, tipo=?,
-              unidad_medida=?, precio_venta=?, updated_at=GETDATE()
+              unidad_medida=?, precio_venta=?, stock_minimo=?, updated_at=GETDATE()
             WHERE id=?
         """, (data.codigo, data.nombre, data.descripcion, data.tipo,
-              data.unidad_medida, data.precio_venta, pid))
+              data.unidad_medida, data.precio_venta, data.stock_minimo, pid))
         if cursor.rowcount == 0:
             raise HTTPException(404, "Producto no encontrado")
         db.commit()
@@ -185,25 +215,55 @@ async def importar_csv(file: UploadFile = File(...), payload=Depends(require_rol
     if not required.issubset(df.columns):
         raise HTTPException(400, f"El CSV debe tener las columnas: {', '.join(required)}")
 
-    imported = 0
-    errors = []
+    db_choice = payload.get("db", "sqlserver")
+    imported, errors = 0, []
 
-    with get_mysql_conn() as conn:
-        cursor = conn.cursor()
+    if db_choice == "mongo":
+        mdb = get_mongo_db()
         for _, row in df.iterrows():
             try:
-                pid = str(uuid.uuid4())
-                cursor.execute("""
-                    INSERT INTO productos (id, codigo, nombre, tipo, unidad_medida, precio_venta, is_active)
-                    VALUES (%s,%s,%s,%s,%s,%s,1)
-                    ON DUPLICATE KEY UPDATE
-                      nombre=VALUES(nombre), precio_venta=VALUES(precio_venta)
-                """, (pid, row["codigo"], row["nombre"], row["tipo"],
-                      row["unidad_medida"], float(row["precio_venta"])))
+                mdb.productos.update_one(
+                    {"codigo": str(row["codigo"])},
+                    {"$set": {
+                        "nombre": row["nombre"], "tipo": row["tipo"],
+                        "unidad_medida": row["unidad_medida"],
+                        "precio_venta": float(row["precio_venta"]),
+                        "updated_at": datetime.utcnow(),
+                    },
+                     "$setOnInsert": {
+                        "_id": str(uuid.uuid4()), "codigo": str(row["codigo"]),
+                        "descripcion": None, "stock_actual": None, "stock_minimo": None,
+                        "is_active": True, "created_by": payload["sub"],
+                        "created_at": datetime.utcnow(),
+                    }},
+                    upsert=True,
+                )
                 imported += 1
             except Exception as e:
                 errors.append({"fila": row.get("codigo", "?"), "error": str(e)})
-        conn.commit()
+    else:
+        with get_conn(db_choice) as db:
+            cursor = db.cursor()
+            for _, row in df.iterrows():
+                try:
+                    cursor.execute("SELECT id FROM productos WHERE codigo=?", (str(row["codigo"]),))
+                    existing = cursor.fetchone()
+                    if existing:
+                        cursor.execute(
+                            "UPDATE productos SET nombre=?, precio_venta=?, updated_at=GETDATE() WHERE codigo=?",
+                            (row["nombre"], float(row["precio_venta"]), str(row["codigo"])),
+                        )
+                    else:
+                        pid = str(uuid.uuid4())
+                        cursor.execute("""
+                            INSERT INTO productos (id, codigo, nombre, tipo, unidad_medida, precio_venta, created_by)
+                            VALUES (?,?,?,?,?,?,?)
+                        """, (pid, str(row["codigo"]), row["nombre"], row["tipo"],
+                              row["unidad_medida"], float(row["precio_venta"]), payload["sub"]))
+                    imported += 1
+                except Exception as e:
+                    errors.append({"fila": row.get("codigo", "?"), "error": str(e)})
+            db.commit()
 
     return {"importados": imported, "errores": errors}
 
@@ -220,74 +280,55 @@ def ver_configuracion(payload=Depends(require_role(*ROLE_ADMIN))):
     }
 
 
-# ─── Estado BDs ───────────────────────────────────────────────────────────────
+# ─── Estado de BDs ────────────────────────────────────────────────────────────
 
 @router.get("/bd-status")
 def bd_status(payload=Depends(require_role(*ROLE_ADMIN))):
-    import time
-
     resultados = []
-    activa = None
 
-    # SQL Server
     try:
         t0 = time.monotonic()
-        with get_sqlserver_conn() as db:
+        with get_conn("sqlserver") as db:
             db.cursor().execute("SELECT 1")
         ms = round((time.monotonic() - t0) * 1000)
-        resultados.append({"nombre": "SQL Server", "estado": "online", "ms": ms, "prioridad": 1})
-        if not activa:
-            activa = "SQL Server"
+        resultados.append({
+            "nombre": "SQL Server", "tipo": "Relacional",
+            "host": "Azure Brasil (on-premise)", "estado": "online", "ms": ms,
+        })
     except Exception as e:
-        resultados.append({"nombre": "SQL Server", "estado": "offline", "ms": None, "prioridad": 1, "error": str(e)})
+        resultados.append({
+            "nombre": "SQL Server", "tipo": "Relacional",
+            "host": "Azure Brasil (on-premise)", "estado": "offline", "ms": None, "error": str(e),
+        })
 
-    # MySQL
     try:
         t0 = time.monotonic()
-        with get_mysql_conn() as db:
+        with get_conn("postgres") as db:
             db.cursor().execute("SELECT 1")
         ms = round((time.monotonic() - t0) * 1000)
-        resultados.append({"nombre": "MySQL", "estado": "online", "ms": ms, "prioridad": 2})
-        if not activa:
-            activa = "MySQL"
+        resultados.append({
+            "nombre": "Neon PostgreSQL", "tipo": "Relacional Cloud",
+            "host": "AWS us-east-1 (Neon)", "estado": "online", "ms": ms,
+        })
     except Exception as e:
-        resultados.append({"nombre": "MySQL", "estado": "offline", "ms": None, "prioridad": 2, "error": str(e)})
+        resultados.append({
+            "nombre": "Neon PostgreSQL", "tipo": "Relacional Cloud",
+            "host": "AWS us-east-1 (Neon)", "estado": "offline", "ms": None, "error": str(e),
+        })
 
-    # PostgreSQL
     try:
         t0 = time.monotonic()
-        with get_postgres_conn() as db:
-            db.cursor().execute("SELECT 1")
+        mdb = get_mongo_db()
+        mdb.client.admin.command("ping")
         ms = round((time.monotonic() - t0) * 1000)
-        resultados.append({"nombre": "PostgreSQL", "estado": "online", "ms": ms, "prioridad": 3})
-        if not activa:
-            activa = "PostgreSQL"
+        resultados.append({
+            "nombre": "MongoDB Atlas", "tipo": "NoSQL Cloud",
+            "host": "MongoDB Atlas (cloud)", "estado": "online", "ms": ms,
+        })
     except Exception as e:
-        resultados.append({"nombre": "PostgreSQL", "estado": "offline", "ms": None, "prioridad": 3, "error": str(e)})
+        resultados.append({
+            "nombre": "MongoDB Atlas", "tipo": "NoSQL Cloud",
+            "host": "MongoDB Atlas (cloud)", "estado": "offline", "ms": None, "error": str(e),
+        })
 
-    # Pendientes de replicación (solo si SQL Server está online)
-    replicacion = None
-    try:
-        with get_sqlserver_conn() as db:
-            cursor = db.cursor()
-            cursor.execute("""
-                SELECT
-                    SUM(CASE WHEN replicado_mysql=0 THEN 1 ELSE 0 END) as pendientes_mysql,
-                    SUM(CASE WHEN replicado_pg=0 THEN 1 ELSE 0 END) as pendientes_pg,
-                    MAX(replicado_at) as ultimo_replicado
-                FROM replicacion_log
-            """)
-            row = cursor.fetchone()
-            replicacion = {
-                "pendientes_mysql": row[0] or 0,
-                "pendientes_pg":    row[1] or 0,
-                "ultimo_replicado": str(row[2]) if row[2] else None,
-            }
-    except:
-        pass
-
-    return {
-        "bd_activa": activa,
-        "bases": resultados,
-        "replicacion": replicacion,
-    }
+    return {"bases": resultados}

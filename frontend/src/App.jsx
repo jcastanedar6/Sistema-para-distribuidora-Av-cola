@@ -12,6 +12,7 @@ import NuevaFactura from './pages/Ventas/NuevaFactura'
 import Clientes from './pages/Ventas/Clientes'
 import Proveedores from './pages/Ventas/Proveedores'
 import FacturasProveedor from './pages/Ventas/FacturasProveedor'
+import NuevaFacturaProveedor from './pages/Ventas/NuevaFacturaProveedor'
 import GerenciaDashboard from './pages/Gerencia/Dashboard'
 import CuentasCobrar from './pages/Gerencia/CuentasCobrar'
 import CuentasPagar from './pages/Gerencia/CuentasPagar'
@@ -117,6 +118,11 @@ export default function App() {
       <Route path="/ventas/facturas-proveedor" element={
         <ProtectedRoute moduloKey="facturas-proveedor">
           <AppLayout><FacturasProveedor /></AppLayout>
+        </ProtectedRoute>
+      } />
+      <Route path="/ventas/facturas-proveedor/nueva" element={
+        <ProtectedRoute moduloKey="facturas-proveedor">
+          <AppLayout><NuevaFacturaProveedor /></AppLayout>
         </ProtectedRoute>
       } />
       <Route path="/ventas/clientes" element={

@@ -1,19 +1,18 @@
 import uuid
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from typing import Optional, List
 
 from fastapi import APIRouter, HTTPException, Depends, Query
 from pydantic import BaseModel
 
 from app.auth.dependencies import require_role
-from app.database import get_sqlserver_conn
+from app.database import get_conn, get_mongo_db
 
 router = APIRouter(prefix="/ventas", tags=["ventas"])
-
 ROLES_VENTAS = ("ventas", "admin")
 
 
-# ─── Schemas ─────────────────────────────────────────────────────────────────
+# ─── Schemas ──────────────────────────────────────────────────────────────────
 
 class LineaFacturaIn(BaseModel):
     producto_id: str
@@ -22,7 +21,7 @@ class LineaFacturaIn(BaseModel):
 
 
 class FacturaVentaIn(BaseModel):
-    tipo_pago: str  # 'credito' | 'contado'
+    tipo_pago: str
     cliente_id: str
     fecha_vence: Optional[date] = None
     notas: Optional[str] = None
@@ -47,45 +46,31 @@ class ProveedorIn(BaseModel):
     correo: Optional[str] = None
 
 
+class LineaFacturaProveedorIn(BaseModel):
+    producto_id: str
+    cantidad: float
+    precio_unitario: float
+    descripcion: Optional[str] = None
+
+
 class FacturaProveedorIn(BaseModel):
     numero_factura: str
     tipo_pago: str
     proveedor_id: str
     fecha_vence: Optional[date] = None
-    subtotal: float
     impuesto: float = 0.0
     notas: Optional[str] = None
+    lineas: List[LineaFacturaProveedorIn]
 
 
-# ─── Proveedores ─────────────────────────────────────────────────────────────
+# ─── Helpers ──────────────────────────────────────────────────────────────────
 
-@router.get("/proveedores")
-def listar_proveedores(payload=Depends(require_role(*ROLES_VENTAS))):
-    with get_sqlserver_conn() as db:
-        cursor = db.cursor()
-        cursor.execute(
-            "SELECT id, nombre, nit, direccion, telefono, correo "
-            "FROM proveedores WHERE is_active=1 ORDER BY nombre"
-        )
-        cols = [c[0] for c in cursor.description]
-        return [dict(zip(cols, row)) for row in cursor.fetchall()]
+def _m(doc: dict) -> dict:
+    """MongoDB: renombra _id → id."""
+    if doc and "_id" in doc:
+        doc["id"] = str(doc.pop("_id"))
+    return doc
 
-
-@router.post("/proveedores", status_code=201)
-def crear_proveedor(data: ProveedorIn, payload=Depends(require_role(*ROLES_VENTAS))):
-    pid = str(uuid.uuid4())
-    with get_sqlserver_conn() as db:
-        cursor = db.cursor()
-        cursor.execute(
-            "INSERT INTO proveedores (id, nombre, nit, direccion, telefono, correo, created_by) "
-            "VALUES (?,?,?,?,?,?,?)",
-            (pid, data.nombre, data.nit, data.direccion, data.telefono, data.correo, payload["sub"]),
-        )
-        db.commit()
-    return {"id": pid, "nombre": data.nombre}
-
-
-# ─── Helpers ─────────────────────────────────────────────────────────────────
 
 def _calcular_linea(precio_unitario: float, cantidad: float) -> dict:
     precio_costo = round(precio_unitario * 0.85, 2)
@@ -100,12 +85,11 @@ def _calcular_factura(subtotal: float) -> dict:
     return {"impuesto_5pct": impuesto, "total": total}
 
 
-def _generar_numero_factura(tipo_pago: str, cursor) -> str:
+def _numero_sql(tipo_pago: str, cursor) -> str:
     prefix = "CRE" if tipo_pago == "credito" else "CON"
     ym = datetime.utcnow().strftime("%Y%m")
     cursor.execute(
-        "SELECT COUNT(*) as cnt FROM facturas_venta "
-        "WHERE numero_factura LIKE ?",
+        "SELECT COUNT(*) as cnt FROM facturas_venta WHERE numero_factura LIKE ?",
         (f"{prefix}-{ym}-%",),
     )
     row = cursor.fetchone()
@@ -113,11 +97,70 @@ def _generar_numero_factura(tipo_pago: str, cursor) -> str:
     return f"{prefix}-{ym}-{seq:05d}"
 
 
+def _numero_mongo(tipo_pago: str, mdb) -> str:
+    prefix = "CRE" if tipo_pago == "credito" else "CON"
+    ym = datetime.utcnow().strftime("%Y%m")
+    count = mdb.facturas_venta.count_documents(
+        {"numero_factura": {"$regex": f"^{prefix}-{ym}-"}}
+    )
+    return f"{prefix}-{ym}-{count + 1:05d}"
+
+
+def _to_dt(d: date) -> datetime:
+    return datetime(d.year, d.month, d.day)
+
+
+# ─── Proveedores ──────────────────────────────────────────────────────────────
+
+@router.get("/proveedores")
+def listar_proveedores(payload=Depends(require_role(*ROLES_VENTAS))):
+    db_choice = payload.get("db", "sqlserver")
+    if db_choice == "mongo":
+        mdb = get_mongo_db()
+        return [_m(d) for d in mdb.proveedores.find({"is_active": True}).sort("nombre", 1)]
+    with get_conn(db_choice) as db:
+        cursor = db.cursor()
+        cursor.execute(
+            "SELECT id, nombre, nit, direccion, telefono, correo "
+            "FROM proveedores WHERE is_active=1 ORDER BY nombre"
+        )
+        cols = [c[0] for c in cursor.description]
+        return [dict(zip(cols, row)) for row in cursor.fetchall()]
+
+
+@router.post("/proveedores", status_code=201)
+def crear_proveedor(data: ProveedorIn, payload=Depends(require_role(*ROLES_VENTAS))):
+    pid = str(uuid.uuid4())
+    db_choice = payload.get("db", "sqlserver")
+    if db_choice == "mongo":
+        mdb = get_mongo_db()
+        mdb.proveedores.insert_one({
+            "_id": pid, "nombre": data.nombre, "nit": data.nit,
+            "direccion": data.direccion, "telefono": data.telefono,
+            "correo": data.correo, "created_by": payload["sub"],
+            "created_at": datetime.utcnow(), "is_active": True,
+        })
+        return {"id": pid, "nombre": data.nombre}
+    with get_conn(db_choice) as db:
+        cursor = db.cursor()
+        cursor.execute(
+            "INSERT INTO proveedores (id, nombre, nit, direccion, telefono, correo, created_by) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (pid, data.nombre, data.nit, data.direccion, data.telefono, data.correo, payload["sub"]),
+        )
+        db.commit()
+    return {"id": pid, "nombre": data.nombre}
+
+
 # ─── Clientes ─────────────────────────────────────────────────────────────────
 
 @router.get("/clientes")
 def listar_clientes(payload=Depends(require_role(*ROLES_VENTAS))):
-    with get_sqlserver_conn() as db:
+    db_choice = payload.get("db", "sqlserver")
+    if db_choice == "mongo":
+        mdb = get_mongo_db()
+        return [_m(d) for d in mdb.clientes.find({"is_active": True}).sort("nombre", 1)]
+    with get_conn(db_choice) as db:
         cursor = db.cursor()
         cursor.execute(
             "SELECT id, nombre, nit, direccion, telefono, correo, limite_credito, dias_credito "
@@ -129,34 +172,53 @@ def listar_clientes(payload=Depends(require_role(*ROLES_VENTAS))):
 
 @router.post("/clientes", status_code=201)
 def crear_cliente(data: ClienteIn, payload=Depends(require_role(*ROLES_VENTAS))):
-    cliente_id = str(uuid.uuid4())
-    with get_sqlserver_conn() as db:
+    cid = str(uuid.uuid4())
+    db_choice = payload.get("db", "sqlserver")
+    if db_choice == "mongo":
+        mdb = get_mongo_db()
+        mdb.clientes.insert_one({
+            "_id": cid, "nombre": data.nombre, "nit": data.nit,
+            "direccion": data.direccion, "telefono": data.telefono,
+            "correo": data.correo, "limite_credito": data.limite_credito,
+            "dias_credito": data.dias_credito, "created_by": payload["sub"],
+            "created_at": datetime.utcnow(), "is_active": True,
+        })
+        return {"id": cid, "nombre": data.nombre}
+    with get_conn(db_choice) as db:
         cursor = db.cursor()
         cursor.execute(
-            "INSERT INTO clientes (id, nombre, nit, direccion, telefono, correo, limite_credito, dias_credito, created_by) "
-            "VALUES (?,?,?,?,?,?,?,?,?)",
-            (cliente_id, data.nombre, data.nit, data.direccion, data.telefono,
+            "INSERT INTO clientes (id, nombre, nit, direccion, telefono, correo, "
+            "limite_credito, dias_credito, created_by) VALUES (?,?,?,?,?,?,?,?,?)",
+            (cid, data.nombre, data.nit, data.direccion, data.telefono,
              data.correo, data.limite_credito, data.dias_credito, payload["sub"]),
         )
         db.commit()
-    return {"id": cliente_id, "nombre": data.nombre}
+    return {"id": cid, "nombre": data.nombre}
 
 
 # ─── Productos ────────────────────────────────────────────────────────────────
 
 @router.get("/productos")
 def listar_productos(payload=Depends(require_role(*ROLES_VENTAS))):
-    with get_sqlserver_conn() as db:
+    db_choice = payload.get("db", "sqlserver")
+    if db_choice == "mongo":
+        mdb = get_mongo_db()
+        docs = [_m(d) for d in mdb.productos.find({"is_active": True}).sort("nombre", 1)]
+        for d in docs:
+            d["precio_costo"] = round(d.get("precio_venta", 0) * 0.85, 2)
+        return docs
+    with get_conn(db_choice) as db:
         cursor = db.cursor()
         cursor.execute(
-            "SELECT id, codigo, nombre, tipo, unidad_medida, precio_venta "
+            "SELECT id, codigo, nombre, tipo, unidad_medida, precio_venta, stock_actual "
             "FROM productos WHERE is_active=1 ORDER BY nombre"
         )
         cols = [c[0] for c in cursor.description]
         rows = []
         for row in cursor.fetchall():
             r = dict(zip(cols, row))
-            r["precio_costo"] = round(r["precio_venta"] * 0.85, 2)
+            r["precio_costo"] = round(float(r["precio_venta"]) * 0.85, 2)
+            r["stock_actual"] = float(r["stock_actual"]) if r["stock_actual"] is not None else None
             rows.append(r)
         return rows
 
@@ -172,83 +234,153 @@ def crear_factura(data: FacturaVentaIn, payload=Depends(require_role(*ROLES_VENT
     if not data.lineas:
         raise HTTPException(400, "La factura debe tener al menos una línea")
 
-    # Validar crédito disponible si es factura a crédito
-    if data.tipo_pago == "credito":
-        with get_sqlserver_conn() as db:
-            cursor = db.cursor()
-            cursor.execute("""
-                SELECT c.limite_credito, c.dias_credito,
-                       ISNULL(SUM(f.total), 0) as saldo_pendiente,
-                       MAX(CASE WHEN f.fecha_vence < GETDATE() THEN 1 ELSE 0 END) as tiene_vencida
-                FROM clientes c
-                LEFT JOIN facturas_venta f
-                  ON f.cliente_id = c.id AND f.tipo_pago='credito' AND f.estado='pendiente'
-                WHERE c.id = ?
-                GROUP BY c.limite_credito, c.dias_credito
-            """, (data.cliente_id,))
-            row = cursor.fetchone()
-
-        if row:
-            if row.tiene_vencida:
-                raise HTTPException(
-                    400,
-                    "Este cliente tiene facturas a crédito vencidas. Regularice el saldo antes de facturar."
-                )
-            if row.limite_credito > 0 and row.saldo_pendiente >= row.limite_credito:
-                raise HTTPException(
-                    400,
-                    f"Cliente topado: saldo pendiente Q {row.saldo_pendiente:.2f} alcanza el límite de Q {row.limite_credito:.2f}."
-                )
-
+    db_choice = payload.get("db", "sqlserver")
     factura_id = str(uuid.uuid4())
     subtotal = 0.0
     lineas_resultado = []
 
-    with get_sqlserver_conn() as db:
-        cursor = db.cursor()
-        numero = _generar_numero_factura(data.tipo_pago, cursor)
+    for linea in data.lineas:
+        calc = _calcular_linea(linea.precio_unitario, linea.cantidad)
+        subtotal += calc["subtotal_linea"]
+        lineas_resultado.append({
+            "producto_id": linea.producto_id,
+            "cantidad": linea.cantidad,
+            "precio_unitario": linea.precio_unitario,
+            **calc,
+        })
 
+    calc_fac = _calcular_factura(subtotal)
+
+    if db_choice == "mongo":
+        mdb = get_mongo_db()
+
+        # Validar stock antes de cualquier inserción
         for linea in data.lineas:
-            calc = _calcular_linea(linea.precio_unitario, linea.cantidad)
-            subtotal += calc["subtotal_linea"]
-            lineas_resultado.append({
-                "producto_id": linea.producto_id,
-                "cantidad": linea.cantidad,
-                "precio_unitario": linea.precio_unitario,
-                **calc,
-            })
+            prod = mdb.productos.find_one({"_id": linea.producto_id, "is_active": True})
+            if not prod:
+                raise HTTPException(400, f"Producto no encontrado: {linea.producto_id}")
+            stock = prod.get("stock_actual")
+            if stock is None or float(stock) < linea.cantidad:
+                disp = f"{float(stock):.3f}" if stock is not None else "sin existencia"
+                raise HTTPException(400, f"Stock insuficiente para '{prod.get('nombre')}'. Disponible: {disp}")
 
-        calc_fac = _calcular_factura(subtotal)
+        if data.tipo_pago == "credito":
+            cliente = mdb.clientes.find_one({"_id": data.cliente_id})
+            if cliente:
+                pendientes = list(mdb.facturas_venta.find({
+                    "cliente_id": data.cliente_id, "tipo_pago": "credito",
+                    "estado": "pendiente", "is_active": True,
+                }))
+                saldo = sum(f.get("total", 0) for f in pendientes)
+                tiene_vencida = any(
+                    f.get("fecha_vence") and f["fecha_vence"] < datetime.utcnow()
+                    for f in pendientes
+                )
+                if tiene_vencida:
+                    raise HTTPException(400, "Este cliente tiene facturas a crédito vencidas.")
+                lim = cliente.get("limite_credito", 0)
+                if lim > 0 and saldo >= lim:
+                    raise HTTPException(400, f"Cliente topado: saldo Q {saldo:.2f} / límite Q {lim:.2f}.")
 
-        cursor.execute("""
-            INSERT INTO facturas_venta
-              (id, numero_factura, tipo_pago, cliente_id, fecha_vence,
-               subtotal, impuesto_5pct, total, notas, created_by)
-            VALUES (?,?,?,?,?,?,?,?,?,?)
-        """, (factura_id, numero, data.tipo_pago, data.cliente_id,
-              data.fecha_vence, round(subtotal, 2),
-              calc_fac["impuesto_5pct"], calc_fac["total"],
-              data.notas, payload["sub"]))
-
+        numero = _numero_mongo(data.tipo_pago, mdb)
+        mdb.facturas_venta.insert_one({
+            "_id": factura_id,
+            "numero_factura": numero,
+            "tipo_pago": data.tipo_pago,
+            "cliente_id": data.cliente_id,
+            "fecha_vence": _to_dt(data.fecha_vence) if data.fecha_vence else None,
+            "subtotal": round(subtotal, 2),
+            "impuesto_5pct": calc_fac["impuesto_5pct"],
+            "total": calc_fac["total"],
+            "notas": data.notas,
+            "estado": "pendiente",
+            "created_by": payload["sub"],
+            "created_at": datetime.utcnow(),
+            "is_active": True,
+        })
         for linea in lineas_resultado:
-            detalle_id = str(uuid.uuid4())
-            cursor.execute("""
-                INSERT INTO detalle_factura_venta
-                  (id, factura_id, producto_id, cantidad, precio_unitario,
-                   precio_costo, margen, subtotal_linea)
-                VALUES (?,?,?,?,?,?,?,?)
-            """, (detalle_id, factura_id, linea["producto_id"], linea["cantidad"],
-                  linea["precio_unitario"], linea["precio_costo"],
-                  linea["margen"], linea["subtotal_linea"]))
+            mdb.detalle_factura_venta.insert_one({
+                "_id": str(uuid.uuid4()),
+                "factura_id": factura_id,
+                "producto_id": linea["producto_id"],
+                "cantidad": linea["cantidad"],
+                "precio_unitario": linea["precio_unitario"],
+                "precio_costo": linea["precio_costo"],
+                "margen": linea["margen"],
+                "subtotal_linea": linea["subtotal_linea"],
+                "created_at": datetime.utcnow(),
+            })
+            mdb.productos.update_one(
+                {"_id": linea["producto_id"]},
+                {"$inc": {"stock_actual": -linea["cantidad"]}, "$set": {"updated_at": datetime.utcnow()}},
+            )
 
-        db.commit()
+    else:
+        if data.tipo_pago == "credito":
+            with get_conn(db_choice) as db:
+                cursor = db.cursor()
+                cursor.execute("""
+                    SELECT c.limite_credito, c.dias_credito,
+                           ISNULL(SUM(f.total), 0) as saldo_pendiente,
+                           MAX(CASE WHEN f.fecha_vence < GETDATE() THEN 1 ELSE 0 END) as tiene_vencida
+                    FROM clientes c
+                    LEFT JOIN facturas_venta f
+                      ON f.cliente_id = c.id AND f.tipo_pago='credito' AND f.estado='pendiente'
+                    WHERE c.id = ?
+                    GROUP BY c.limite_credito, c.dias_credito
+                """, (data.cliente_id,))
+                row = cursor.fetchone()
+            if row:
+                if row.tiene_vencida:
+                    raise HTTPException(400, "Este cliente tiene facturas a crédito vencidas.")
+                if row.limite_credito > 0 and row.saldo_pendiente >= row.limite_credito:
+                    raise HTTPException(400, f"Cliente topado: saldo Q {row.saldo_pendiente:.2f} / límite Q {row.limite_credito:.2f}.")
+
+        with get_conn(db_choice) as db:
+            cursor = db.cursor()
+
+            # Validar stock de todos los productos en la misma transacción
+            for linea in data.lineas:
+                cursor.execute(
+                    "SELECT nombre, stock_actual FROM productos WHERE id=? AND is_active=1",
+                    (linea.producto_id,),
+                )
+                prod = cursor.fetchone()
+                if not prod:
+                    raise HTTPException(400, f"Producto no encontrado: {linea.producto_id}")
+                stock = float(prod.stock_actual) if prod.stock_actual is not None else None
+                if stock is None or stock < linea.cantidad:
+                    disp = f"{stock:.3f}" if stock is not None else "sin existencia"
+                    raise HTTPException(400, f"Stock insuficiente para '{prod.nombre}'. Disponible: {disp}")
+
+            numero = _numero_sql(data.tipo_pago, cursor)
+            cursor.execute("""
+                INSERT INTO facturas_venta
+                  (id, numero_factura, tipo_pago, cliente_id, fecha_vence,
+                   subtotal, impuesto_5pct, total, notas, created_by)
+                VALUES (?,?,?,?,?,?,?,?,?,?)
+            """, (factura_id, numero, data.tipo_pago, data.cliente_id,
+                  data.fecha_vence, round(subtotal, 2),
+                  calc_fac["impuesto_5pct"], calc_fac["total"],
+                  data.notas, payload["sub"]))
+            for linea in lineas_resultado:
+                cursor.execute("""
+                    INSERT INTO detalle_factura_venta
+                      (id, factura_id, producto_id, cantidad, precio_unitario,
+                       precio_costo, margen, subtotal_linea)
+                    VALUES (?,?,?,?,?,?,?,?)
+                """, (str(uuid.uuid4()), factura_id, linea["producto_id"],
+                      linea["cantidad"], linea["precio_unitario"],
+                      linea["precio_costo"], linea["margen"], linea["subtotal_linea"]))
+                cursor.execute(
+                    "UPDATE productos SET stock_actual = stock_actual - ?, updated_at = GETDATE() WHERE id = ?",
+                    (linea["cantidad"], linea["producto_id"]),
+                )
+            db.commit()
 
     return {
-        "id": factura_id,
-        "numero_factura": numero,
-        "subtotal": round(subtotal, 2),
-        **calc_fac,
-        "lineas": lineas_resultado,
+        "id": factura_id, "numero_factura": numero,
+        "subtotal": round(subtotal, 2), **calc_fac, "lineas": lineas_resultado,
     }
 
 
@@ -260,13 +392,43 @@ def listar_facturas(
     hasta: Optional[date] = Query(None),
     payload=Depends(require_role(*ROLES_VENTAS)),
 ):
+    db_choice = payload.get("db", "sqlserver")
+
+    if db_choice == "mongo":
+        mdb = get_mongo_db()
+        match = {"is_active": True}
+        if estado:
+            match["estado"] = estado
+        if tipo_pago:
+            match["tipo_pago"] = tipo_pago
+        date_filter = {}
+        if desde:
+            date_filter["$gte"] = _to_dt(desde)
+        if hasta:
+            date_filter["$lt"] = _to_dt(hasta) + timedelta(days=1)
+        if date_filter:
+            match["fecha_emision"] = date_filter
+        pipeline = [
+            {"$match": match},
+            {"$lookup": {"from": "clientes", "localField": "cliente_id", "foreignField": "_id", "as": "c"}},
+            {"$unwind": "$c"},
+            {"$project": {
+                "id": {"$toString": "$_id"}, "_id": 0,
+                "numero_factura": 1, "tipo_pago": 1, "estado": 1,
+                "subtotal": 1, "impuesto_5pct": 1, "total": 1,
+                "fecha_emision": 1, "fecha_vence": 1, "fecha_pago": 1,
+                "cliente_nombre": "$c.nombre",
+            }},
+            {"$sort": {"fecha_emision": -1}},
+        ]
+        return list(mdb.facturas_venta.aggregate(pipeline))
+
     query = """
         SELECT f.id, f.numero_factura, f.tipo_pago, f.estado,
                f.subtotal, f.impuesto_5pct, f.total,
                f.fecha_emision, f.fecha_vence, f.fecha_pago,
                c.nombre as cliente_nombre
-        FROM facturas_venta f
-        JOIN clientes c ON c.id = f.cliente_id
+        FROM facturas_venta f JOIN clientes c ON c.id = f.cliente_id
         WHERE f.is_active=1
     """
     params = []
@@ -283,8 +445,7 @@ def listar_facturas(
         query += " AND CAST(f.fecha_emision AS DATE) <= ?"
         params.append(hasta)
     query += " ORDER BY f.fecha_emision DESC"
-
-    with get_sqlserver_conn() as db:
+    with get_conn(db_choice) as db:
         cursor = db.cursor()
         cursor.execute(query, params)
         cols = [c[0] for c in cursor.description]
@@ -293,7 +454,26 @@ def listar_facturas(
 
 @router.get("/facturas/{factura_id}")
 def detalle_factura(factura_id: str, payload=Depends(require_role(*ROLES_VENTAS))):
-    with get_sqlserver_conn() as db:
+    db_choice = payload.get("db", "sqlserver")
+
+    if db_choice == "mongo":
+        mdb = get_mongo_db()
+        fac = mdb.facturas_venta.find_one({"_id": factura_id, "is_active": True})
+        if not fac:
+            raise HTTPException(404, "Factura no encontrada")
+        cliente = mdb.clientes.find_one({"_id": fac["cliente_id"]}) or {}
+        fac["cliente_nombre"] = cliente.get("nombre")
+        fac["cliente_nit"] = cliente.get("nit")
+        lineas = list(mdb.detalle_factura_venta.find({"factura_id": factura_id}))
+        for l in lineas:
+            prod = mdb.productos.find_one({"_id": l.get("producto_id")}) or {}
+            l["producto_nombre"] = prod.get("nombre")
+            l["unidad_medida"] = prod.get("unidad_medida")
+            _m(l)
+        fac["lineas"] = lineas
+        return _m(fac)
+
+    with get_conn(db_choice) as db:
         cursor = db.cursor()
         cursor.execute("""
             SELECT f.*, c.nombre as cliente_nombre, c.nit as cliente_nit
@@ -305,7 +485,6 @@ def detalle_factura(factura_id: str, payload=Depends(require_role(*ROLES_VENTAS)
             raise HTTPException(404, "Factura no encontrada")
         cols = [c[0] for c in cursor.description]
         factura = dict(zip(cols, row))
-
         cursor.execute("""
             SELECT d.*, p.nombre as producto_nombre, p.unidad_medida
             FROM detalle_factura_venta d JOIN productos p ON p.id=d.producto_id
@@ -313,17 +492,27 @@ def detalle_factura(factura_id: str, payload=Depends(require_role(*ROLES_VENTAS)
         """, (factura_id,))
         cols_d = [c[0] for c in cursor.description]
         factura["lineas"] = [dict(zip(cols_d, r)) for r in cursor.fetchall()]
-
     return factura
 
 
 @router.patch("/facturas/{factura_id}/pagar")
 def marcar_pagada(factura_id: str, payload=Depends(require_role(*ROLES_VENTAS))):
-    with get_sqlserver_conn() as db:
+    db_choice = payload.get("db", "sqlserver")
+    now = datetime.utcnow()
+    if db_choice == "mongo":
+        mdb = get_mongo_db()
+        result = mdb.facturas_venta.update_one(
+            {"_id": factura_id},
+            {"$set": {"estado": "pagada", "fecha_pago": now, "updated_at": now}},
+        )
+        if result.matched_count == 0:
+            raise HTTPException(404, "Factura no encontrada")
+        return {"message": "Factura marcada como pagada"}
+    with get_conn(db_choice) as db:
         cursor = db.cursor()
         cursor.execute(
             "UPDATE facturas_venta SET estado='pagada', fecha_pago=?, updated_at=? WHERE id=?",
-            (datetime.utcnow(), datetime.utcnow(), factura_id),
+            (now, now, factura_id),
         )
         if cursor.rowcount == 0:
             raise HTTPException(404, "Factura no encontrada")
@@ -335,9 +524,38 @@ def marcar_pagada(factura_id: str, payload=Depends(require_role(*ROLES_VENTAS)))
 
 @router.post("/facturas-proveedor", status_code=201)
 def crear_factura_proveedor(data: FacturaProveedorIn, payload=Depends(require_role(*ROLES_VENTAS))):
+    if not data.lineas:
+        raise HTTPException(400, "La factura debe tener al menos una línea de producto")
     fid = str(uuid.uuid4())
-    total = round(data.subtotal + data.impuesto, 2)
-    with get_sqlserver_conn() as db:
+    subtotal = round(sum(l.cantidad * l.precio_unitario for l in data.lineas), 2)
+    total = round(subtotal + data.impuesto, 2)
+    db_choice = payload.get("db", "sqlserver")
+
+    if db_choice == "mongo":
+        mdb = get_mongo_db()
+        mdb.facturas_proveedor.insert_one({
+            "_id": fid, "numero_factura": data.numero_factura,
+            "tipo_pago": data.tipo_pago, "proveedor_id": data.proveedor_id,
+            "fecha_vence": _to_dt(data.fecha_vence) if data.fecha_vence else None,
+            "subtotal": subtotal, "impuesto": data.impuesto, "total": total,
+            "notas": data.notas, "estado": "pendiente",
+            "created_by": payload["sub"], "created_at": datetime.utcnow(), "is_active": True,
+        })
+        for linea in data.lineas:
+            subtotal_linea = round(linea.cantidad * linea.precio_unitario, 2)
+            mdb.detalle_factura_proveedor.insert_one({
+                "_id": str(uuid.uuid4()), "factura_id": fid,
+                "producto_id": linea.producto_id, "descripcion": linea.descripcion,
+                "cantidad": linea.cantidad, "precio_unitario": linea.precio_unitario,
+                "subtotal_linea": subtotal_linea, "created_at": datetime.utcnow(),
+            })
+            mdb.productos.update_one(
+                {"_id": linea.producto_id},
+                {"$inc": {"stock_actual": linea.cantidad}, "$set": {"updated_at": datetime.utcnow()}},
+            )
+        return {"id": fid, "numero_factura": data.numero_factura, "subtotal": subtotal, "total": total}
+
+    with get_conn(db_choice) as db:
         cursor = db.cursor()
         cursor.execute("""
             INSERT INTO facturas_proveedor
@@ -345,10 +563,22 @@ def crear_factura_proveedor(data: FacturaProveedorIn, payload=Depends(require_ro
                subtotal, impuesto, total, notas, created_by)
             VALUES (?,?,?,?,?,?,?,?,?,?)
         """, (fid, data.numero_factura, data.tipo_pago, data.proveedor_id,
-              data.fecha_vence, data.subtotal, data.impuesto, total,
+              data.fecha_vence, subtotal, data.impuesto, total,
               data.notas, payload["sub"]))
+        for linea in data.lineas:
+            subtotal_linea = round(linea.cantidad * linea.precio_unitario, 2)
+            cursor.execute("""
+                INSERT INTO detalle_factura_proveedor
+                  (id, factura_id, producto_id, descripcion, cantidad, precio_unitario, subtotal_linea)
+                VALUES (?,?,?,?,?,?,?)
+            """, (str(uuid.uuid4()), fid, linea.producto_id, linea.descripcion,
+                  linea.cantidad, linea.precio_unitario, subtotal_linea))
+            cursor.execute(
+                "UPDATE productos SET stock_actual = ISNULL(stock_actual, 0) + ?, updated_at = GETDATE() WHERE id = ?",
+                (linea.cantidad, linea.producto_id),
+            )
         db.commit()
-    return {"id": fid, "numero_factura": data.numero_factura, "total": total}
+    return {"id": fid, "numero_factura": data.numero_factura, "subtotal": subtotal, "total": total}
 
 
 @router.get("/facturas-proveedor")
@@ -356,13 +586,32 @@ def listar_facturas_proveedor(
     estado: Optional[str] = Query(None),
     payload=Depends(require_role(*ROLES_VENTAS)),
 ):
+    db_choice = payload.get("db", "sqlserver")
+    if db_choice == "mongo":
+        mdb = get_mongo_db()
+        match = {"is_active": True}
+        if estado:
+            match["estado"] = estado
+        pipeline = [
+            {"$match": match},
+            {"$lookup": {"from": "proveedores", "localField": "proveedor_id", "foreignField": "_id", "as": "p"}},
+            {"$unwind": "$p"},
+            {"$project": {
+                "id": {"$toString": "$_id"}, "_id": 0,
+                "numero_factura": 1, "tipo_pago": 1, "estado": 1,
+                "subtotal": 1, "impuesto": 1, "total": 1,
+                "fecha_emision": 1, "fecha_vence": 1, "fecha_pago": 1,
+                "proveedor_nombre": "$p.nombre",
+            }},
+            {"$sort": {"fecha_emision": -1}},
+        ]
+        return list(mdb.facturas_proveedor.aggregate(pipeline))
     query = """
         SELECT fp.id, fp.numero_factura, fp.tipo_pago, fp.estado,
                fp.subtotal, fp.impuesto, fp.total,
                fp.fecha_emision, fp.fecha_vence, fp.fecha_pago,
                p.nombre as proveedor_nombre
-        FROM facturas_proveedor fp
-        JOIN proveedores p ON p.id=fp.proveedor_id
+        FROM facturas_proveedor fp JOIN proveedores p ON p.id=fp.proveedor_id
         WHERE fp.is_active=1
     """
     params = []
@@ -370,8 +619,7 @@ def listar_facturas_proveedor(
         query += " AND fp.estado=?"
         params.append(estado)
     query += " ORDER BY fp.fecha_emision DESC"
-
-    with get_sqlserver_conn() as db:
+    with get_conn(db_choice) as db:
         cursor = db.cursor()
         cursor.execute(query, params)
         cols = [c[0] for c in cursor.description]
@@ -380,11 +628,22 @@ def listar_facturas_proveedor(
 
 @router.patch("/facturas-proveedor/{fid}/pagar")
 def pagar_factura_proveedor(fid: str, payload=Depends(require_role(*ROLES_VENTAS))):
-    with get_sqlserver_conn() as db:
+    db_choice = payload.get("db", "sqlserver")
+    now = datetime.utcnow()
+    if db_choice == "mongo":
+        mdb = get_mongo_db()
+        result = mdb.facturas_proveedor.update_one(
+            {"_id": fid},
+            {"$set": {"estado": "pagada", "fecha_pago": now, "updated_at": now}},
+        )
+        if result.matched_count == 0:
+            raise HTTPException(404, "Factura no encontrada")
+        return {"message": "Factura de proveedor marcada como pagada"}
+    with get_conn(db_choice) as db:
         cursor = db.cursor()
         cursor.execute(
             "UPDATE facturas_proveedor SET estado='pagada', fecha_pago=?, updated_at=? WHERE id=?",
-            (datetime.utcnow(), datetime.utcnow(), fid),
+            (now, now, fid),
         )
         if cursor.rowcount == 0:
             raise HTTPException(404, "Factura no encontrada")

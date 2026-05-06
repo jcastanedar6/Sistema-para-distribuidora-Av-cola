@@ -121,57 +121,76 @@ export default function NuevaFactura() {
           </div>
 
           <div className="flex flex-col gap-3">
-            {lineas.map((linea, i) => (
-              <div key={i} className="grid grid-cols-12 gap-2 items-end">
-                <div className="col-span-5">
-                  <Select
-                    value={linea.producto_id}
-                    onChange={(e) => updateLinea(i, 'producto_id', e.target.value)}
-                    required
-                  >
-                    <option value="">Producto...</option>
-                    {productos.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.nombre} ({p.unidad_medida})
-                      </option>
-                    ))}
-                  </Select>
-                </div>
-                <div className="col-span-3">
-                  <Input
-                    type="number"
-                    step="0.001"
-                    min="0.001"
-                    placeholder="Cantidad"
-                    value={linea.cantidad}
-                    onChange={(e) => updateLinea(i, 'cantidad', e.target.value)}
-                    required
-                  />
-                </div>
-                <div className="col-span-3">
-                  <Input
-                    type="number"
-                    step="0.01"
-                    min="0.01"
-                    placeholder="Precio"
-                    value={linea.precio_unitario}
-                    onChange={(e) => updateLinea(i, 'precio_unitario', e.target.value)}
-                    required
-                  />
-                </div>
-                <div className="col-span-1">
-                  {lineas.length > 1 && (
-                    <button
-                      type="button"
-                      onClick={() => setLineas(lineas.filter((_, idx) => idx !== i))}
-                      className="text-red-400 hover:text-red-600 text-lg leading-none"
-                    >
-                      ×
-                    </button>
+            {lineas.map((linea, i) => {
+              const prod = productos.find((p) => p.id === linea.producto_id)
+              const stock = prod ? prod.stock_actual : undefined
+              const sinStock = stock === null || stock === undefined || stock <= 0
+              const cantidadSolicitada = parseFloat(linea.cantidad) || 0
+              const stockInsuficiente = linea.producto_id && cantidadSolicitada > 0 && (sinStock || stock < cantidadSolicitada)
+
+              return (
+                <div key={i} className="flex flex-col gap-1">
+                  <div className="grid grid-cols-12 gap-2 items-end">
+                    <div className="col-span-5">
+                      <Select
+                        value={linea.producto_id}
+                        onChange={(e) => updateLinea(i, 'producto_id', e.target.value)}
+                        required
+                      >
+                        <option value="">Producto...</option>
+                        {productos.map((p) => {
+                          const s = p.stock_actual
+                          const noHay = s === null || s === undefined || s <= 0
+                          return (
+                            <option key={p.id} value={p.id}>
+                              {p.nombre} ({p.unidad_medida}){noHay ? ' — Sin existencia' : ` — ${Number(s).toFixed(3)} disp.`}
+                            </option>
+                          )
+                        })}
+                      </Select>
+                    </div>
+                    <div className="col-span-3">
+                      <Input
+                        type="number"
+                        step="0.001"
+                        min="0.001"
+                        placeholder="Cantidad"
+                        value={linea.cantidad}
+                        onChange={(e) => updateLinea(i, 'cantidad', e.target.value)}
+                        required
+                      />
+                    </div>
+                    <div className="col-span-3">
+                      <Input
+                        type="number"
+                        step="0.01"
+                        min="0.01"
+                        placeholder="Precio"
+                        value={linea.precio_unitario}
+                        onChange={(e) => updateLinea(i, 'precio_unitario', e.target.value)}
+                        required
+                      />
+                    </div>
+                    <div className="col-span-1">
+                      {lineas.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => setLineas(lineas.filter((_, idx) => idx !== i))}
+                          className="text-red-400 hover:text-red-600 text-lg leading-none"
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {stockInsuficiente && (
+                    <p className="text-xs text-red-600 ml-1">
+                      {sinStock ? 'Sin existencia — registrá una entrada de mercadería primero' : `Disponible: ${Number(stock).toFixed(3)}`}
+                    </p>
                   )}
                 </div>
-              </div>
-            ))}
+              )
+            })}
           </div>
 
           <div className="mt-6 border-t pt-4 text-right space-y-1">

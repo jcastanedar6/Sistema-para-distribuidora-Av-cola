@@ -7,7 +7,7 @@ import Modal from '../../components/UI/Modal'
 import FormField, { Input, Select } from '../../components/UI/FormField'
 import { formatGTQ } from '../../utils/currency'
 
-const FORM_VACIO = { codigo: '', nombre: '', descripcion: '', tipo: 'carnico', unidad_medida: 'kg', precio_venta: '' }
+const FORM_VACIO = { codigo: '', nombre: '', descripcion: '', tipo: 'carnico', unidad_medida: 'kg', precio_venta: '', stock_minimo: '' }
 
 export default function Productos() {
   const qc = useQueryClient()
@@ -43,6 +43,7 @@ export default function Productos() {
       tipo: prod.tipo,
       unidad_medida: prod.unidad_medida,
       precio_venta: prod.precio_venta,
+      stock_minimo: prod.stock_minimo ?? '',
     })
     setEditId(prod.id)
     setModal(true)
@@ -51,16 +52,39 @@ export default function Productos() {
   const handleSubmit = (e) => {
     e.preventDefault()
     setError('')
-    saveMut.mutate({ ...form, precio_venta: parseFloat(form.precio_venta) })
+    saveMut.mutate({
+      ...form,
+      precio_venta: parseFloat(form.precio_venta),
+      stock_minimo: form.stock_minimo !== '' ? parseFloat(form.stock_minimo) : null,
+    })
   }
 
   const columns = [
-    { key: 'codigo',         header: 'Código' },
-    { key: 'nombre',         header: 'Nombre' },
-    { key: 'tipo',           header: 'Tipo',    render: (r) => r.tipo === 'carnico' ? 'Cárnico' : 'Empacado' },
-    { key: 'unidad_medida',  header: 'Unidad' },
-    { key: 'precio_venta',   header: 'Precio venta', render: (r) => formatGTQ(r.precio_venta) },
-    { key: 'precio_costo',   header: 'Precio costo', render: (r) => formatGTQ(r.precio_costo) },
+    { key: 'codigo',        header: 'Código' },
+    { key: 'nombre',        header: 'Nombre' },
+    { key: 'tipo',          header: 'Tipo', render: (r) => r.tipo === 'carnico' ? 'Cárnico' : 'Empacado' },
+    { key: 'unidad_medida', header: 'Unidad' },
+    { key: 'precio_venta',  header: 'Precio venta', render: (r) => formatGTQ(r.precio_venta) },
+    { key: 'precio_costo',  header: 'Precio costo', render: (r) => formatGTQ(r.precio_costo) },
+    {
+      key: 'stock_actual', header: 'Stock actual',
+      render: (r) => {
+        if (r.stock_actual === null || r.stock_actual === undefined) {
+          return <span className="text-xs text-red-500 font-medium">Sin existencia</span>
+        }
+        const bajo = r.stock_minimo != null && r.stock_actual <= r.stock_minimo
+        return (
+          <span className={bajo ? 'text-orange-600 font-semibold' : 'text-gray-700'}>
+            {Number(r.stock_actual).toFixed(3)}
+            {bajo && ' ⚠'}
+          </span>
+        )
+      },
+    },
+    {
+      key: 'stock_minimo', header: 'Stock mín.',
+      render: (r) => r.stock_minimo != null ? Number(r.stock_minimo).toFixed(3) : '—',
+    },
     {
       key: 'acciones', header: '',
       render: (r) => (
@@ -112,14 +136,24 @@ export default function Productos() {
               </Select>
             </FormField>
           </div>
-          <FormField label="Precio de venta (Q)" required>
-            <Input
-              type="number" step="0.01" min="0.01"
-              value={form.precio_venta}
-              onChange={(e) => setForm({ ...form, precio_venta: e.target.value })}
-              required
-            />
-          </FormField>
+          <div className="grid grid-cols-2 gap-3">
+            <FormField label="Precio de venta (Q)" required>
+              <Input
+                type="number" step="0.01" min="0.01"
+                value={form.precio_venta}
+                onChange={(e) => setForm({ ...form, precio_venta: e.target.value })}
+                required
+              />
+            </FormField>
+            <FormField label="Stock mínimo (alerta)">
+              <Input
+                type="number" step="0.001" min="0"
+                placeholder="Ej. 10.000"
+                value={form.stock_minimo}
+                onChange={(e) => setForm({ ...form, stock_minimo: e.target.value })}
+              />
+            </FormField>
+          </div>
           {form.precio_venta && (
             <p className="text-xs text-gray-500">
               Precio costo: {formatGTQ(parseFloat(form.precio_venta) * 0.85)} · Margen: {formatGTQ(parseFloat(form.precio_venta) * 0.15)}
