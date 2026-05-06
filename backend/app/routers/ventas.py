@@ -73,7 +73,7 @@ def _m(doc: dict) -> dict:
 
 
 def _calcular_linea(precio_unitario: float, cantidad: float) -> dict:
-    precio_costo = round(precio_unitario * 0.85, 2)
+    precio_costo = round(precio_unitario / 1.30, 2)
     margen = round(precio_unitario - precio_costo, 2)
     subtotal_linea = round(precio_unitario * cantidad, 2)
     return {"precio_costo": precio_costo, "margen": margen, "subtotal_linea": subtotal_linea}
@@ -217,7 +217,7 @@ def listar_productos(payload=Depends(require_role(*ROLES_VENTAS))):
         rows = []
         for row in cursor.fetchall():
             r = dict(zip(cols, row))
-            r["precio_costo"] = round(float(r["precio_venta"]) * 0.85, 2)
+            r["precio_costo"] = round(float(r["precio_venta"]) / 1.30, 2)
             r["stock_actual"] = float(r["stock_actual"]) if r["stock_actual"] is not None else None
             rows.append(r)
         return rows
@@ -543,6 +543,7 @@ def crear_factura_proveedor(data: FacturaProveedorIn, payload=Depends(require_ro
         })
         for linea in data.lineas:
             subtotal_linea = round(linea.cantidad * linea.precio_unitario, 2)
+            precio_venta = round(linea.precio_unitario * 1.30, 2)
             mdb.detalle_factura_proveedor.insert_one({
                 "_id": str(uuid.uuid4()), "factura_id": fid,
                 "producto_id": linea.producto_id, "descripcion": linea.descripcion,
@@ -551,7 +552,8 @@ def crear_factura_proveedor(data: FacturaProveedorIn, payload=Depends(require_ro
             })
             mdb.productos.update_one(
                 {"_id": linea.producto_id},
-                {"$inc": {"stock_actual": linea.cantidad}, "$set": {"updated_at": datetime.utcnow()}},
+                {"$inc": {"stock_actual": linea.cantidad},
+                 "$set": {"precio_venta": precio_venta, "updated_at": datetime.utcnow()}},
             )
         return {"id": fid, "numero_factura": data.numero_factura, "subtotal": subtotal, "total": total}
 
@@ -567,6 +569,7 @@ def crear_factura_proveedor(data: FacturaProveedorIn, payload=Depends(require_ro
               data.notas, payload["sub"]))
         for linea in data.lineas:
             subtotal_linea = round(linea.cantidad * linea.precio_unitario, 2)
+            precio_venta = round(linea.precio_unitario * 1.30, 2)
             cursor.execute("""
                 INSERT INTO detalle_factura_proveedor
                   (id, factura_id, producto_id, descripcion, cantidad, precio_unitario, subtotal_linea)
@@ -574,8 +577,9 @@ def crear_factura_proveedor(data: FacturaProveedorIn, payload=Depends(require_ro
             """, (str(uuid.uuid4()), fid, linea.producto_id, linea.descripcion,
                   linea.cantidad, linea.precio_unitario, subtotal_linea))
             cursor.execute(
-                "UPDATE productos SET stock_actual = ISNULL(stock_actual, 0) + ?, updated_at = GETDATE() WHERE id = ?",
-                (linea.cantidad, linea.producto_id),
+                "UPDATE productos SET stock_actual = ISNULL(stock_actual, 0) + ?, "
+                "precio_venta = ROUND(? * 1.30, 2), updated_at = GETDATE() WHERE id = ?",
+                (linea.cantidad, linea.precio_unitario, linea.producto_id),
             )
         db.commit()
     return {"id": fid, "numero_factura": data.numero_factura, "subtotal": subtotal, "total": total}

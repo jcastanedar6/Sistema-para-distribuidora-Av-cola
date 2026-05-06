@@ -182,6 +182,11 @@ export default function NuevaFacturaProveedor() {
                     onChange={(e) => updateLinea(i, 'precio_unitario', e.target.value)}
                     required
                   />
+                  {linea.precio_unitario && (
+                    <p className="text-xs text-green-700 mt-0.5">
+                      Venta: {formatGTQ(parseFloat(linea.precio_unitario) * 1.30)}
+                    </p>
+                  )}
                 </div>
                 <div className="col-span-1">
                   {lineas.length > 1 && (

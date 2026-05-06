@@ -137,12 +137,12 @@ export default function Productos() {
             </FormField>
           </div>
           <div className="grid grid-cols-2 gap-3">
-            <FormField label="Precio de venta (Q)" required>
+            <FormField label="Precio de venta (Q)">
               <Input
-                type="number" step="0.01" min="0.01"
+                type="number" step="0.01" min="0"
+                placeholder="Se calcula al ingresar mercadería"
                 value={form.precio_venta}
                 onChange={(e) => setForm({ ...form, precio_venta: e.target.value })}
-                required
               />
             </FormField>
             <FormField label="Stock mínimo (alerta)">

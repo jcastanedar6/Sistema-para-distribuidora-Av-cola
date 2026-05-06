@@ -33,7 +33,7 @@ class ProductoIn(BaseModel):
     descripcion: Optional[str] = None
     tipo: str
     unidad_medida: str
-    precio_venta: float
+    precio_venta: float = 0.0
     stock_minimo: Optional[float] = None
 
 
@@ -130,7 +130,8 @@ def listar_productos(payload=Depends(require_role(*ROLE_ADMIN))):
         docs = list(mdb.productos.find({}).sort("nombre", 1))
         for d in docs:
             d["id"] = str(d.pop("_id"))
-            d["precio_costo"] = round(d.get("precio_venta", 0) * 0.85, 2)
+            pv = d.get("precio_venta") or 0
+            d["precio_costo"] = round(pv / 1.30, 2) if pv else 0.0
         return docs
     with get_conn(db_choice) as db:
         cursor = db.cursor()
@@ -142,7 +143,7 @@ def listar_productos(payload=Depends(require_role(*ROLE_ADMIN))):
         rows = []
         for row in cursor.fetchall():
             r = dict(zip(cols, row))
-            r["precio_costo"] = round(float(r["precio_venta"]) * 0.85, 2)
+            r["precio_costo"] = round(float(r["precio_venta"]) / 1.30, 2) if r["precio_venta"] else 0.0
             r["stock_actual"] = float(r["stock_actual"]) if r["stock_actual"] is not None else None
             r["stock_minimo"] = float(r["stock_minimo"]) if r["stock_minimo"] is not None else None
             rows.append(r)
