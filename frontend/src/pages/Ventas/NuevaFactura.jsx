@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery, useMutation } from '@tanstack/react-query'
 import api from '../../services/api'
@@ -15,11 +15,19 @@ export default function NuevaFactura() {
   const [fechaVence, setFechaVence] = useState('')
   const [notas, setNotas] = useState('')
   const [lineas, setLineas] = useState([{ ...LINEA_VACIA }])
+  const [margenPct, setMargenPct] = useState(35)
   const [error, setError] = useState('')
 
   const { data: clientes = [] } = useQuery({
     queryKey: ['clientes'],
     queryFn: () => api.get('/ventas/clientes').then((r) => r.data),
+  })
+
+  const { data: creditoStatus } = useQuery({
+    queryKey: ['cliente-saldo', clienteId],
+    queryFn: () => api.get(`/ventas/clientes/${clienteId}/saldo`).then((r) => r.data),
+    enabled: tipoPago === 'credito' && !!clienteId,
+    staleTime: 30_000,
   })
 
   const { data: productos = [] } = useQuery({
@@ -33,13 +41,40 @@ export default function NuevaFactura() {
     onError: (err) => setError(err.response?.data?.detail || 'Error al crear factura'),
   })
 
+  const calcularFechaVence = (cid, tipo) => {
+    if (tipo !== 'credito' || !cid) return
+    const cliente = clientes.find((c) => c.id === cid)
+    if (!cliente) return
+    const dias = cliente.dias_credito > 0 ? cliente.dias_credito : 30
+    const fecha = new Date()
+    fecha.setDate(fecha.getDate() + dias)
+    setFechaVence(fecha.toISOString().split('T')[0])
+  }
+
+  useEffect(() => {
+    calcularFechaVence(clienteId, tipoPago)
+  }, [clienteId, tipoPago, clientes])
+
+  const precioSugerido = (prod) =>
+    prod ? parseFloat((prod.precio_venta * (1 + margenPct / 100)).toFixed(2)) : ''
+
   const updateLinea = (i, field, value) => {
     const nuevas = lineas.map((l, idx) => (idx === i ? { ...l, [field]: value } : l))
     if (field === 'producto_id') {
       const prod = productos.find((p) => p.id === value)
-      if (prod) nuevas[i].precio_unitario = prod.precio_venta
+      if (prod) nuevas[i].precio_unitario = precioSugerido(prod)
     }
     setLineas(nuevas)
+  }
+
+  const aplicarMargen = (pct) => {
+    setMargenPct(pct)
+    setLineas((prev) => prev.map((l) => {
+      if (!l.producto_id) return l
+      const prod = productos.find((p) => p.id === l.producto_id)
+      if (!prod) return l
+      return { ...l, precio_unitario: parseFloat((prod.precio_venta * (1 + pct / 100)).toFixed(2)) }
+    }))
   }
 
   const subtotal = lineas.reduce((acc, l) => {
@@ -58,6 +93,7 @@ export default function NuevaFactura() {
       cliente_id: clienteId,
       fecha_vence: fechaVence || undefined,
       notas: notas || undefined,
+      margen_porcentaje: margenPct,
       lineas: lineas.map((l) => ({
         producto_id: l.producto_id,
         cantidad: parseFloat(l.cantidad),
@@ -79,6 +115,18 @@ export default function NuevaFactura() {
                 <option key={c.id} value={c.id}>{c.nombre}</option>
               ))}
             </Select>
+            {tipoPago === 'credito' && clienteId && creditoStatus && (
+              <div className={`mt-1.5 text-xs px-2.5 py-1.5 rounded-md ${
+                creditoStatus.topado
+                  ? 'bg-red-50 text-red-700 border border-red-200 font-semibold'
+                  : 'bg-green-50 text-green-700 border border-green-100'
+              }`}>
+                {creditoStatus.topado
+                  ? `Crédito agotado — debe abonar mínimo ${formatGTQ(creditoStatus.saldo_pendiente * 0.5)} para facturar`
+                  : `Disponible: ${formatGTQ(creditoStatus.disponible)} de ${formatGTQ(creditoStatus.limite_credito)}`
+                }
+              </div>
+            )}
           </FormField>
 
           <FormField label="Tipo de pago" required>
@@ -96,8 +144,31 @@ export default function NuevaFactura() {
                 onChange={(e) => setFechaVence(e.target.value)}
                 required
               />
+              {clienteId && fechaVence && (() => {
+                const cliente = clientes.find((c) => c.id === clienteId)
+                return cliente?.dias_credito
+                  ? <p className="text-xs text-gray-400 mt-0.5">Calculado: {cliente.dias_credito} días de crédito</p>
+                  : null
+              })()}
             </FormField>
           )}
+
+          <FormField label="% Margen de ganancia">
+            <div className="flex items-center gap-2">
+              <Input
+                type="number"
+                step="1"
+                min="1"
+                max="500"
+                value={margenPct}
+                onChange={(e) => aplicarMargen(parseFloat(e.target.value) || 35)}
+                className="w-24"
+              />
+              <span className="text-xs text-gray-400">
+                Precio = costo × {(1 + margenPct / 100).toFixed(2)}
+              </span>
+            </div>
+          </FormField>
 
           <FormField label="Notas" className="sm:col-span-2">
             <Input

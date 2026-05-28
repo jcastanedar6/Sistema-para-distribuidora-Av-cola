@@ -1,10 +1,17 @@
+import { useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import api from '../../services/api'
 import DataTable from '../../components/UI/DataTable'
+import Modal from '../../components/UI/Modal'
+import Button from '../../components/UI/Button'
+import FormField, { Input } from '../../components/UI/FormField'
 import { formatGTQ } from '../../utils/currency'
 
 export default function CuentasCobrar() {
   const qc = useQueryClient()
+  const [pagoModal, setPagoModal] = useState(false)
+  const [facturaAPagar, setFacturaAPagar] = useState(null)
+  const [numDocumento, setNumDocumento] = useState('')
 
   const { data = [], isLoading } = useQuery({
     queryKey: ['cuentas-cobrar'],
@@ -12,13 +19,28 @@ export default function CuentasCobrar() {
   })
 
   const cobrarMut = useMutation({
-    mutationFn: (id) => api.patch(`/ventas/facturas/${id}/pagar`),
+    mutationFn: ({ id, numero_documento }) =>
+      api.patch(`/ventas/facturas/${id}/pagar`, { numero_documento }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['cuentas-cobrar'] })
       qc.invalidateQueries({ queryKey: ['facturas-venta'] })
       qc.invalidateQueries({ queryKey: ['alertas'] })
+      setPagoModal(false)
+      setFacturaAPagar(null)
+      setNumDocumento('')
     },
   })
+
+  const abrirPago = (factura) => {
+    setFacturaAPagar(factura)
+    setNumDocumento('')
+    setPagoModal(true)
+  }
+
+  const confirmarPago = (e) => {
+    e.preventDefault()
+    cobrarMut.mutate({ id: facturaAPagar.id, numero_documento: numDocumento || null })
+  }
 
   const columns = [
     { key: 'numero_factura', header: 'N° Factura' },
@@ -45,10 +67,7 @@ export default function CuentasCobrar() {
       key: 'acciones', header: '',
       render: (r) => (
         <button
-          onClick={() => {
-            if (confirm(`¿Registrar cobro de ${formatGTQ(r.total)} a ${r.cliente}?`))
-              cobrarMut.mutate(r.id)
-          }}
+          onClick={() => abrirPago(r)}
           className="text-xs font-medium text-green-700 hover:underline whitespace-nowrap"
         >
           Registrar cobro
@@ -75,6 +94,35 @@ export default function CuentasCobrar() {
           : <DataTable columns={columns} data={data} />
         }
       </div>
+
+      <Modal open={pagoModal} onClose={() => setPagoModal(false)} title="Registrar Cobro">
+        {facturaAPagar && (
+          <form onSubmit={confirmarPago} className="flex flex-col gap-4">
+            <div className="bg-gray-50 rounded-lg p-3 text-sm text-gray-700">
+              <p><span className="font-medium">Factura:</span> {facturaAPagar.numero_factura}</p>
+              <p><span className="font-medium">Cliente:</span> {facturaAPagar.cliente}</p>
+              <p><span className="font-medium">Total:</span> {formatGTQ(facturaAPagar.total)}</p>
+            </div>
+            <FormField label="N° de documento de pago" required>
+              <Input
+                value={numDocumento}
+                onChange={(e) => setNumDocumento(e.target.value)}
+                placeholder="Cheque, transferencia, recibo..."
+                required
+                autoFocus
+              />
+            </FormField>
+            <div className="flex gap-3 justify-end pt-1">
+              <Button type="button" variant="ghost" onClick={() => setPagoModal(false)}>
+                Cancelar
+              </Button>
+              <Button type="submit" loading={cobrarMut.isPending}>
+                Confirmar cobro
+              </Button>
+            </div>
+          </form>
+        )}
+      </Modal>
     </div>
   )
 }

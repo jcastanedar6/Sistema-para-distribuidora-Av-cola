@@ -6,14 +6,23 @@ import Button from '../../components/UI/Button'
 import Modal from '../../components/UI/Modal'
 import FormField, { Input } from '../../components/UI/FormField'
 import { formatGTQ } from '../../utils/currency'
+import { useAuth } from '../../hooks/useAuth'
 
 const FORM_VACIO = { nombre: '', nit: '', direccion: '', telefono: '', correo: '', limite_credito: '', dias_credito: '30' }
 
 export default function Clientes() {
   const qc = useQueryClient()
+  const { user } = useAuth()
+  const esAdmin = user?.rol_id === 1
+
   const [modal, setModal] = useState(false)
   const [form, setForm] = useState(FORM_VACIO)
   const [error, setError] = useState('')
+
+  const [creditoModal, setCreditoModal] = useState(false)
+  const [clienteCredito, setClienteCredito] = useState(null)
+  const [creditoForm, setCreditoForm] = useState({ limite_credito: '', dias_credito: '' })
+  const [creditoError, setCreditoError] = useState('')
 
   const { data = [], isLoading } = useQuery({
     queryKey: ['clientes'],
@@ -30,6 +39,26 @@ export default function Clientes() {
     onError: (err) => setError(err.response?.data?.detail || 'Error al guardar'),
   })
 
+  const creditoMut = useMutation({
+    mutationFn: ({ id, ...body }) => api.patch(`/ventas/clientes/${id}/credito`, body),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['clientes'] })
+      setCreditoModal(false)
+      setClienteCredito(null)
+    },
+    onError: (err) => setCreditoError(err.response?.data?.detail || 'Error al actualizar crédito'),
+  })
+
+  const abrirCredito = (cliente) => {
+    setClienteCredito(cliente)
+    setCreditoForm({
+      limite_credito: cliente.limite_credito ?? '',
+      dias_credito: cliente.dias_credito ?? 30,
+    })
+    setCreditoError('')
+    setCreditoModal(true)
+  }
+
   const handleSubmit = (e) => {
     e.preventDefault()
     setError('')
@@ -40,13 +69,33 @@ export default function Clientes() {
     })
   }
 
+  const handleCreditoSubmit = (e) => {
+    e.preventDefault()
+    setCreditoError('')
+    creditoMut.mutate({
+      id: clienteCredito.id,
+      limite_credito: parseFloat(creditoForm.limite_credito) || 0,
+      dias_credito: parseInt(creditoForm.dias_credito) || 30,
+    })
+  }
+
   const columns = [
     { key: 'nombre',         header: 'Nombre' },
     { key: 'nit',            header: 'NIT' },
     { key: 'telefono',       header: 'Teléfono' },
-    { key: 'correo',         header: 'Correo' },
     { key: 'limite_credito', header: 'Límite crédito', render: (r) => formatGTQ(r.limite_credito) },
     { key: 'dias_credito',   header: 'Días crédito',   render: (r) => `${r.dias_credito} días` },
+    ...(esAdmin ? [{
+      key: 'credito', header: '',
+      render: (r) => (
+        <button
+          onClick={() => abrirCredito(r)}
+          className="text-xs text-brand-red hover:underline font-medium"
+        >
+          Ajustar crédito
+        </button>
+      ),
+    }] : []),
   ]
 
   return (
@@ -65,6 +114,7 @@ export default function Clientes() {
         }
       </div>
 
+      {/* Modal nuevo cliente */}
       <Modal open={modal} onClose={() => setModal(false)} title="Nuevo Cliente">
         <form onSubmit={handleSubmit} className="flex flex-col gap-4">
           <FormField label="Nombre" required>
@@ -113,9 +163,7 @@ export default function Clientes() {
           <div className="grid grid-cols-2 gap-3">
             <FormField label="Límite de crédito (Q)">
               <Input
-                type="number"
-                step="0.01"
-                min="0"
+                type="number" step="0.01" min="0"
                 value={form.limite_credito}
                 onChange={(e) => setForm({ ...form, limite_credito: e.target.value })}
                 placeholder="0.00"
@@ -123,9 +171,7 @@ export default function Clientes() {
             </FormField>
             <FormField label="Días de crédito">
               <Input
-                type="number"
-                min="1"
-                max="365"
+                type="number" min="1" max="365"
                 value={form.dias_credito}
                 onChange={(e) => setForm({ ...form, dias_credito: e.target.value })}
                 placeholder="30"
@@ -140,6 +186,39 @@ export default function Clientes() {
             <Button type="submit" loading={crearMut.isPending}>Guardar</Button>
           </div>
         </form>
+      </Modal>
+
+      {/* Modal ajuste de crédito — solo admin */}
+      <Modal open={creditoModal} onClose={() => setCreditoModal(false)} title="Ajustar Crédito">
+        {clienteCredito && (
+          <form onSubmit={handleCreditoSubmit} className="flex flex-col gap-4">
+            <p className="text-sm font-medium text-gray-700">{clienteCredito.nombre}</p>
+            <FormField label="Límite de crédito (Q)" required>
+              <Input
+                type="number" step="0.01" min="0"
+                value={creditoForm.limite_credito}
+                onChange={(e) => setCreditoForm({ ...creditoForm, limite_credito: e.target.value })}
+                placeholder="0.00"
+                required
+                autoFocus
+              />
+            </FormField>
+            <FormField label="Días de crédito" required>
+              <Input
+                type="number" min="1" max="365"
+                value={creditoForm.dias_credito}
+                onChange={(e) => setCreditoForm({ ...creditoForm, dias_credito: e.target.value })}
+                placeholder="30"
+                required
+              />
+            </FormField>
+            {creditoError && <p className="text-sm text-red-600">{creditoError}</p>}
+            <div className="flex gap-3 justify-end pt-2">
+              <Button type="button" variant="ghost" onClick={() => setCreditoModal(false)}>Cancelar</Button>
+              <Button type="submit" loading={creditoMut.isPending}>Guardar</Button>
+            </div>
+          </form>
+        )}
       </Modal>
     </div>
   )

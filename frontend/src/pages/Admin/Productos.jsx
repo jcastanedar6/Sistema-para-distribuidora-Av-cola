@@ -7,7 +7,7 @@ import Modal from '../../components/UI/Modal'
 import FormField, { Input, Select } from '../../components/UI/FormField'
 import { formatGTQ } from '../../utils/currency'
 
-const FORM_VACIO = { codigo: '', nombre: '', descripcion: '', tipo: 'carnico', unidad_medida: 'kg', precio_venta: '', stock_minimo: '' }
+const FORM_VACIO = { codigo: '', nombre: '', descripcion: '', tipo: 'carnico', unidad_medida: 'kg', stock_minimo: '' }
 
 export default function Productos() {
   const qc = useQueryClient()
@@ -42,7 +42,6 @@ export default function Productos() {
       descripcion: prod.descripcion || '',
       tipo: prod.tipo,
       unidad_medida: prod.unidad_medida,
-      precio_venta: prod.precio_venta,
       stock_minimo: prod.stock_minimo ?? '',
     })
     setEditId(prod.id)
@@ -54,7 +53,7 @@ export default function Productos() {
     setError('')
     saveMut.mutate({
       ...form,
-      precio_venta: parseFloat(form.precio_venta),
+      precio_venta: 0,
       stock_minimo: form.stock_minimo !== '' ? parseFloat(form.stock_minimo) : null,
     })
   }
@@ -64,8 +63,7 @@ export default function Productos() {
     { key: 'nombre',        header: 'Nombre' },
     { key: 'tipo',          header: 'Tipo', render: (r) => r.tipo === 'carnico' ? 'Cárnico' : 'Empacado' },
     { key: 'unidad_medida', header: 'Unidad' },
-    { key: 'precio_venta',  header: 'Precio venta', render: (r) => formatGTQ(r.precio_venta) },
-    { key: 'precio_costo',  header: 'Precio costo', render: (r) => formatGTQ(r.precio_costo) },
+    { key: 'precio_venta', header: 'Último costo proveedor', render: (r) => r.precio_venta ? formatGTQ(r.precio_venta) : <span className="text-xs text-gray-400">Sin factura proveedor</span> },
     {
       key: 'stock_actual', header: 'Stock actual',
       render: (r) => {
@@ -136,29 +134,17 @@ export default function Productos() {
               </Select>
             </FormField>
           </div>
-          <div className="grid grid-cols-2 gap-3">
-            <FormField label="Precio de venta (Q)">
-              <Input
-                type="number" step="0.01" min="0"
-                placeholder="Se calcula al ingresar mercadería"
-                value={form.precio_venta}
-                onChange={(e) => setForm({ ...form, precio_venta: e.target.value })}
-              />
-            </FormField>
-            <FormField label="Stock mínimo (alerta)">
-              <Input
-                type="number" step="0.001" min="0"
-                placeholder="Ej. 10.000"
-                value={form.stock_minimo}
-                onChange={(e) => setForm({ ...form, stock_minimo: e.target.value })}
-              />
-            </FormField>
-          </div>
-          {form.precio_venta && (
-            <p className="text-xs text-gray-500">
-              Precio costo: {formatGTQ(parseFloat(form.precio_venta) * 0.85)} · Margen: {formatGTQ(parseFloat(form.precio_venta) * 0.15)}
-            </p>
-          )}
+          <FormField label="Stock mínimo (alerta)">
+            <Input
+              type="number" step="0.001" min="0"
+              placeholder="Ej. 10.000"
+              value={form.stock_minimo}
+              onChange={(e) => setForm({ ...form, stock_minimo: e.target.value })}
+            />
+          </FormField>
+          <p className="text-xs text-gray-400 -mt-2">
+            El precio se actualiza automáticamente al registrar una factura de proveedor.
+          </p>
           {error && <p className="text-sm text-red-600">{error}</p>}
           <div className="flex gap-3 justify-end pt-2">
             <Button type="button" variant="ghost" onClick={() => setModal(false)}>Cancelar</Button>

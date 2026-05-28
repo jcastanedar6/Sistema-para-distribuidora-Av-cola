@@ -14,7 +14,6 @@ export default function NuevaFacturaProveedor() {
   const [proveedorId, setProveedorId] = useState('')
   const [numeroFactura, setNumeroFactura] = useState('')
   const [fechaVence, setFechaVence] = useState('')
-  const [impuesto, setImpuesto] = useState('0')
   const [notas, setNotas] = useState('')
   const [lineas, setLineas] = useState([{ ...LINEA_VACIA }])
   const [error, setError] = useState('')
@@ -42,8 +41,6 @@ export default function NuevaFacturaProveedor() {
   const subtotal = lineas.reduce((acc, l) => {
     return acc + (parseFloat(l.cantidad) || 0) * (parseFloat(l.precio_unitario) || 0)
   }, 0)
-  const impuestoVal = parseFloat(impuesto) || 0
-  const total = subtotal + impuestoVal
 
   const handleSubmit = (e) => {
     e.preventDefault()
@@ -58,7 +55,6 @@ export default function NuevaFacturaProveedor() {
       tipo_pago: tipoPago,
       proveedor_id: proveedorId,
       fecha_vence: fechaVence || undefined,
-      impuesto: impuestoVal,
       notas: notas || undefined,
       lineas: lineasValidas.map((l) => ({
         producto_id: l.producto_id,
@@ -109,16 +105,6 @@ export default function NuevaFacturaProveedor() {
               />
             </FormField>
           )}
-
-          <FormField label="IVA del proveedor (Q)">
-            <Input
-              type="number"
-              step="0.01"
-              min="0"
-              value={impuesto}
-              onChange={(e) => setImpuesto(e.target.value)}
-            />
-          </FormField>
 
           <FormField label="Notas" className="sm:col-span-2">
             <Input
@@ -203,10 +189,8 @@ export default function NuevaFacturaProveedor() {
             ))}
           </div>
 
-          <div className="mt-6 border-t pt-4 text-right space-y-1">
-            <p className="text-sm text-gray-500">Subtotal: {formatGTQ(subtotal)}</p>
-            <p className="text-sm text-gray-500">IVA proveedor: {formatGTQ(impuestoVal)}</p>
-            <p className="text-lg font-bold text-gray-900">Total: {formatGTQ(total)}</p>
+          <div className="mt-6 border-t pt-4 text-right">
+            <p className="text-lg font-bold text-gray-900">Total: {formatGTQ(subtotal)}</p>
           </div>
         </div>
 

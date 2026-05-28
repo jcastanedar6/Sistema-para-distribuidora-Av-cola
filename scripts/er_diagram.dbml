@@ -1,0 +1,162 @@
+// ============================================================
+//  POLLO AL MAYOREO TAMPIQUEÑO — Diagrama Entidad-Relación
+//  Pegar en: https://dbdiagram.io
+// ============================================================
+
+// Define los niveles de acceso del sistema.
+// Tres roles: admin, ventas, gerencia.
+Table roles {
+  id          int             [pk, increment]
+  nombre      nvarchar(50)    [not null]
+  descripcion nvarchar(200)
+  created_at  datetime2
+  is_active   bit
+}
+
+// Empresas o personas que compran productos avícolas.
+// Pueden tener crédito con límite y días de plazo configurables.
+Table clientes {
+  id             uniqueidentifier [pk]
+  nombre         nvarchar(150)    [not null]
+  nit            nvarchar(20)
+  direccion      nvarchar(300)
+  telefono       nvarchar(20)
+  correo         nvarchar(150)
+  limite_credito decimal(12,2)
+  dias_credito   int
+  created_at     datetime2
+  updated_at     datetime2
+  is_active      bit
+}
+
+// Empresas que suministran los productos avícolas a la distribuidora.
+Table proveedores {
+  id         uniqueidentifier [pk]
+  nombre     nvarchar(150)    [not null]
+  nit        nvarchar(20)
+  direccion  nvarchar(300)
+  telefono   nvarchar(20)
+  correo     nvarchar(150)
+  created_at datetime2
+  updated_at datetime2
+  is_active  bit
+}
+
+// Catálogo de productos. Dos tipos: cárnicos (se venden por kg/lb)
+// y empacados (se venden por unidad con código de barras).
+Table productos {
+  id            uniqueidentifier [pk]
+  codigo        nvarchar(50)     [unique]
+  nombre        nvarchar(200)    [not null]
+  descripcion   nvarchar(500)
+  tipo          nvarchar(20)     [not null]
+  unidad_medida nvarchar(20)     [not null]
+  precio_venta  decimal(12,2)    [not null]
+  stock_actual  decimal(12,3)
+  stock_minimo  decimal(12,3)
+  created_at    datetime2
+  updated_at    datetime2
+  is_active     bit
+}
+
+// Empleados con acceso al sistema. Cada usuario tiene un rol
+// que determina qué módulos puede usar.
+Table usuarios {
+  id              uniqueidentifier [pk]
+  nombre          nvarchar(100)    [not null]
+  apellido        nvarchar(100)    [not null]
+  correo          nvarchar(150)    [unique, not null]
+  password_hash   nvarchar(255)    [not null]
+  rol_id          int              [not null, ref: > roles.id]
+  last_login      datetime2
+  must_change_pwd bit
+  created_at      datetime2
+  updated_at      datetime2
+  is_active       bit
+}
+
+// Cabecera de cada venta. Puede ser al contado o al crédito.
+// El impuesto se calcula siempre como 5% del subtotal (Pequeño Contribuyente).
+Table facturas_venta {
+  id             uniqueidentifier [pk]
+  numero_factura nvarchar(30)     [unique, not null]
+  tipo_pago      nvarchar(20)     [not null]
+  cliente_id     uniqueidentifier [not null, ref: > clientes.id]
+  usuario_id     uniqueidentifier [not null, ref: > usuarios.id]
+  fecha_emision  datetime2
+  fecha_vence    datetime2
+  fecha_pago     datetime2
+  subtotal       decimal(12,2)    [not null]
+  impuesto_5pct  decimal(12,2)    [not null]
+  total          decimal(12,2)    [not null]
+  estado         nvarchar(20)
+  notas          nvarchar(500)
+  created_at     datetime2
+  updated_at     datetime2
+  is_active      bit
+}
+
+// Líneas de producto de una factura de venta.
+// precio_costo = precio_unitario * 0.85
+// margen = precio_unitario - precio_costo
+Table detalle_factura_venta {
+  id              uniqueidentifier [pk]
+  factura_id      uniqueidentifier [not null, ref: > facturas_venta.id]
+  producto_id     uniqueidentifier [not null, ref: > productos.id]
+  cantidad        decimal(12,3)    [not null]
+  precio_unitario decimal(12,2)    [not null]
+  precio_costo    decimal(12,2)    [not null]
+  margen          decimal(12,2)    [not null]
+  subtotal_linea  decimal(12,2)    [not null]
+  created_at      datetime2
+}
+
+// Cabecera de cada compra a proveedor.
+// Registra facturas de crédito y contado de los suministros.
+Table facturas_proveedor {
+  id             uniqueidentifier [pk]
+  numero_factura nvarchar(50)     [not null]
+  tipo_pago      nvarchar(20)     [not null]
+  proveedor_id   uniqueidentifier [not null, ref: > proveedores.id]
+  usuario_id     uniqueidentifier [not null, ref: > usuarios.id]
+  fecha_emision  datetime2
+  fecha_vence    datetime2
+  fecha_pago     datetime2
+  subtotal       decimal(12,2)    [not null]
+  impuesto       decimal(12,2)
+  total          decimal(12,2)    [not null]
+  estado         nvarchar(20)
+  notas          nvarchar(500)
+  created_at     datetime2
+  updated_at     datetime2
+  is_active      bit
+}
+
+// Líneas de producto de una factura de compra a proveedor.
+Table detalle_factura_proveedor {
+  id              uniqueidentifier [pk]
+  factura_id      uniqueidentifier [not null, ref: > facturas_proveedor.id]
+  producto_id     uniqueidentifier [ref: > productos.id]
+  descripcion     nvarchar(200)
+  cantidad        decimal(12,3)    [not null]
+  precio_unitario decimal(12,2)    [not null]
+  subtotal_linea  decimal(12,2)    [not null]
+  created_at      datetime2
+}
+
+// Log de georeplicación. Los triggers de SQL Server escriben aquí
+// cada INSERT/UPDATE/DELETE. Un worker Python lee este log y sincroniza
+// los cambios hacia Neon (PostgreSQL) y MongoDB Atlas.
+Table replicacion_log {
+  id              bigint        [pk, increment]
+  tabla           nvarchar(100) [not null]
+  operacion       nvarchar(10)  [not null]
+  registro_id     nvarchar(100) [not null]
+  payload         nvarchar(max)
+  replicado_neon  bit
+  replicado_mongo bit
+  error_neon      nvarchar(500)
+  error_mongo     nvarchar(500)
+  created_at      datetime2
+  replicado_at    datetime2
+}

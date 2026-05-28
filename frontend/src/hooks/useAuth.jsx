@@ -6,15 +6,15 @@ const AuthContext = createContext(null)
 const SUPER_ADMIN = 'jcastanedati10@gmail.com'
 
 function buildUser(data) {
-  const { user } = data
+  const { user, db_choice } = data
   if (!user) return null
+  const base = { ...user, db_choice: db_choice || 'sqlserver' }
   if (user.correo === SUPER_ADMIN || user.rol_id === 1) {
-    return { ...user, permisos: null } // null = acceso total, bypassa checks
+    return { ...base, permisos: null }
   }
-  // null = nunca asignados → default por rol. [] explícito = sin acceso.
   const saved = getPermisos(user.correo)
   const permisos = saved !== null ? saved : permisosDefaultPorRol(user.rol_id)
-  return { ...user, permisos }
+  return { ...base, permisos }
 }
 
 export function AuthProvider({ children }) {

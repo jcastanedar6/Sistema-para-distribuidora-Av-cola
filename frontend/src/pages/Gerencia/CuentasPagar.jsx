@@ -1,10 +1,18 @@
+import { useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import api from '../../services/api'
 import DataTable from '../../components/UI/DataTable'
+import Modal from '../../components/UI/Modal'
+import Button from '../../components/UI/Button'
+import FormField, { Input } from '../../components/UI/FormField'
 import { formatGTQ } from '../../utils/currency'
 
 export default function CuentasPagar() {
   const qc = useQueryClient()
+  const [pagoModal, setPagoModal] = useState(false)
+  const [facturaAPagar, setFacturaAPagar] = useState(null)
+  const [numDocumento, setNumDocumento] = useState('')
+  const [error, setError] = useState('')
 
   const { data = [], isLoading } = useQuery({
     queryKey: ['cuentas-pagar'],
@@ -12,13 +20,31 @@ export default function CuentasPagar() {
   })
 
   const pagarMut = useMutation({
-    mutationFn: (id) => api.patch(`/ventas/facturas-proveedor/${id}/pagar`),
+    mutationFn: ({ id, numero_documento }) =>
+      api.patch(`/ventas/facturas-proveedor/${id}/pagar`, { numero_documento }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['cuentas-pagar'] })
       qc.invalidateQueries({ queryKey: ['facturas-proveedor'] })
       qc.invalidateQueries({ queryKey: ['alertas'] })
+      setPagoModal(false)
+      setFacturaAPagar(null)
+      setNumDocumento('')
     },
+    onError: (err) => setError(err.response?.data?.detail || 'Error al registrar pago'),
   })
+
+  const abrirModal = (factura) => {
+    setFacturaAPagar(factura)
+    setNumDocumento('')
+    setError('')
+    setPagoModal(true)
+  }
+
+  const handlePagar = (e) => {
+    e.preventDefault()
+    setError('')
+    pagarMut.mutate({ id: facturaAPagar.id, numero_documento: numDocumento })
+  }
 
   const columns = [
     { key: 'numero_factura', header: 'N° Factura' },
@@ -45,10 +71,7 @@ export default function CuentasPagar() {
       key: 'acciones', header: '',
       render: (r) => (
         <button
-          onClick={() => {
-            if (confirm(`¿Registrar pago de ${formatGTQ(r.total)} a ${r.proveedor}?`))
-              pagarMut.mutate(r.id)
-          }}
+          onClick={() => abrirModal(r)}
           className="text-xs font-medium text-green-700 hover:underline whitespace-nowrap"
         >
           Registrar pago
@@ -75,6 +98,36 @@ export default function CuentasPagar() {
           : <DataTable columns={columns} data={data} />
         }
       </div>
+
+      <Modal
+        open={pagoModal}
+        onClose={() => setPagoModal(false)}
+        title="Registrar Pago"
+      >
+        {facturaAPagar && (
+          <form onSubmit={handlePagar} className="flex flex-col gap-4">
+            <div className="bg-gray-50 rounded-lg p-3 text-sm text-gray-700 space-y-1">
+              <p><span className="font-medium">Proveedor:</span> {facturaAPagar.proveedor}</p>
+              <p><span className="font-medium">Factura:</span> {facturaAPagar.numero_factura}</p>
+              <p><span className="font-medium">Total:</span> {formatGTQ(facturaAPagar.total)}</p>
+            </div>
+            <FormField label="N° de documento de pago" required>
+              <Input
+                value={numDocumento}
+                onChange={(e) => setNumDocumento(e.target.value)}
+                placeholder="Cheque, transferencia, recibo..."
+                required
+                autoFocus
+              />
+            </FormField>
+            {error && <p className="text-sm text-red-600">{error}</p>}
+            <div className="flex gap-3 justify-end pt-2">
+              <Button type="button" variant="ghost" onClick={() => setPagoModal(false)}>Cancelar</Button>
+              <Button type="submit" loading={pagarMut.isPending}>Confirmar pago</Button>
+            </div>
+          </form>
+        )}
+      </Modal>
     </div>
   )
 }

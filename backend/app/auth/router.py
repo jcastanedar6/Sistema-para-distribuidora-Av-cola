@@ -6,18 +6,23 @@ from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel, EmailStr
 from passlib.context import CryptContext
 
+from typing import Literal
+
 from app.auth.jwt import create_access_token, create_refresh_token, verify_token
 from app.auth.dependencies import require_role
-from app.database import get_sqlserver_conn
+from app.database import get_conn
 from app.services.email import send_otp_email, send_password_reset_email
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 pwd_ctx = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
+DB_CHOICES = Literal["sqlserver", "postgres", "mongo"]
+
 
 class LoginPayload(BaseModel):
     correo: EmailStr
     password: str
+    db_choice: DB_CHOICES = "sqlserver"
 
 
 class OTPPayload(BaseModel):
@@ -39,7 +44,8 @@ def _hash_password(plain: str) -> str:
 
 @router.post("/login")
 async def login(payload: LoginPayload):
-    with get_sqlserver_conn() as db:
+    # Auth always against SQL Server — users table is the source of truth
+    with get_conn("sqlserver") as db:
         cursor = db.cursor()
         cursor.execute(
             "SELECT id, nombre, apellido, password_hash, rol_id, is_active, must_change_pwd "
@@ -53,7 +59,7 @@ async def login(payload: LoginPayload):
     if not _verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Credenciales inválidas")
 
-    with get_sqlserver_conn() as db:
+    with get_conn("sqlserver") as db:
         cursor = db.cursor()
         cursor.execute(
             "UPDATE usuarios SET last_login=? WHERE id=?",
@@ -61,14 +67,16 @@ async def login(payload: LoginPayload):
         )
         db.commit()
 
-    access_token  = create_access_token({"sub": str(user.id), "rol": user.rol_id})
-    refresh_token = create_refresh_token({"sub": str(user.id)})
+    token_data = {"sub": str(user.id), "rol": user.rol_id, "db": payload.db_choice}
+    access_token  = create_access_token(token_data)
+    refresh_token = create_refresh_token({"sub": str(user.id), "db": payload.db_choice})
 
     return {
         "access_token":  access_token,
         "refresh_token": refresh_token,
         "token_type":    "bearer",
         "must_change_pwd": bool(user.must_change_pwd),
+        "db_choice": payload.db_choice,
         "user": {
             "nombre": f"{user.nombre} {user.apellido}",
             "rol_id": user.rol_id,
@@ -85,7 +93,7 @@ async def verify_otp(payload: OTPPayload):
     user_id = token_data["sub"]
     otp_hash = hashlib.sha256(payload.otp.encode()).hexdigest()
 
-    with get_sqlserver_conn() as db:
+    with get_conn("sqlserver") as db:
         cursor = db.cursor()
         cursor.execute(
             "SELECT id, nombre, rol_id, otp_secret, otp_expires_at, must_change_pwd "
@@ -99,7 +107,7 @@ async def verify_otp(payload: OTPPayload):
     if datetime.utcnow() > user.otp_expires_at:
         raise HTTPException(status_code=401, detail="Código expirado, solicitá uno nuevo")
 
-    with get_sqlserver_conn() as db:
+    with get_conn("sqlserver") as db:
         cursor = db.cursor()
         cursor.execute(
             "UPDATE usuarios SET otp_secret=NULL, otp_expires_at=NULL, last_login=? WHERE id=?",
@@ -125,7 +133,7 @@ async def refresh(payload: RefreshPayload):
     if data.get("type") != "refresh":
         raise HTTPException(status_code=401, detail="Refresh token inválido")
 
-    with get_sqlserver_conn() as db:
+    with get_conn("sqlserver") as db:
         cursor = db.cursor()
         cursor.execute("SELECT id, rol_id, is_active FROM usuarios WHERE id=?", (data["sub"],))
         user = cursor.fetchone()
@@ -133,8 +141,9 @@ async def refresh(payload: RefreshPayload):
     if not user or not user.is_active:
         raise HTTPException(status_code=401, detail="Usuario inactivo")
 
-    new_access = create_access_token({"sub": str(user.id), "rol": user.rol_id})
-    new_refresh = create_refresh_token({"sub": str(user.id)})
+    db = data.get("db", "sqlserver")
+    new_access = create_access_token({"sub": str(user.id), "rol": user.rol_id, "db": db})
+    new_refresh = create_refresh_token({"sub": str(user.id), "db": db})
     return {"access_token": new_access, "refresh_token": new_refresh, "token_type": "bearer"}
 
 

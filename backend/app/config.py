@@ -3,11 +3,9 @@ from pydantic_settings import BaseSettings
 
 class Settings(BaseSettings):
     SQLSERVER_DSN: str
-    MYSQL_HOST: str
-    MYSQL_USER: str
-    MYSQL_PASSWORD: str
-    MYSQL_DB: str = "pollo_mayoreo"
-    POSTGRES_DSN: str
+    NEON_URL: str
+    MONGO_URL: str
+    MONGO_DB: str = "pollo_mayoreo"
 
     SMTP_HOST: str = "smtp.gmail.com"
     SMTP_PORT: int = 587

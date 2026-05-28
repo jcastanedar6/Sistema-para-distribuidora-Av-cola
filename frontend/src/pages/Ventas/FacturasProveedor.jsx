@@ -5,11 +5,16 @@ import api from '../../services/api'
 import DataTable from '../../components/UI/DataTable'
 import Badge from '../../components/UI/Badge'
 import Button from '../../components/UI/Button'
+import Modal from '../../components/UI/Modal'
+import FormField, { Input } from '../../components/UI/FormField'
 import { formatGTQ } from '../../utils/currency'
 
 export default function FacturasProveedor() {
   const qc = useQueryClient()
   const [filtroEstado, setFiltroEstado] = useState('')
+  const [pagoModal, setPagoModal] = useState(false)
+  const [facturaAPagar, setFacturaAPagar] = useState(null)
+  const [numDocumento, setNumDocumento] = useState('')
 
   const { data = [], isLoading } = useQuery({
     queryKey: ['facturas-proveedor', filtroEstado],
@@ -19,13 +24,28 @@ export default function FacturasProveedor() {
   })
 
   const pagarMut = useMutation({
-    mutationFn: (id) => api.patch(`/ventas/facturas-proveedor/${id}/pagar`),
+    mutationFn: ({ id, numero_documento }) =>
+      api.patch(`/ventas/facturas-proveedor/${id}/pagar`, { numero_documento }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['facturas-proveedor'] })
       qc.invalidateQueries({ queryKey: ['cuentas-pagar'] })
       qc.invalidateQueries({ queryKey: ['alertas'] })
+      setPagoModal(false)
+      setFacturaAPagar(null)
+      setNumDocumento('')
     },
   })
+
+  const abrirPago = (factura) => {
+    setFacturaAPagar(factura)
+    setNumDocumento('')
+    setPagoModal(true)
+  }
+
+  const confirmarPago = (e) => {
+    e.preventDefault()
+    pagarMut.mutate({ id: facturaAPagar.id, numero_documento: numDocumento || null })
+  }
 
   const columns = [
     { key: 'numero_factura',   header: 'N° Factura' },
@@ -54,7 +74,7 @@ export default function FacturasProveedor() {
       key: 'acciones', header: '',
       render: (r) => r.estado === 'pendiente' ? (
         <button
-          onClick={() => pagarMut.mutate(r.id)}
+          onClick={() => abrirPago(r)}
           className="text-xs font-medium text-green-700 hover:underline"
         >
           Registrar pago
@@ -68,7 +88,7 @@ export default function FacturasProveedor() {
       <div className="flex items-center justify-between mb-6">
         <h1 className="text-xl font-bold text-gray-900">Facturas de Proveedor</h1>
         <Link to="/ventas/facturas-proveedor/nueva">
-          <Button>+ Nueva Factura</Button>
+          <Button>+ Nueva Entrada</Button>
         </Link>
       </div>
 
@@ -93,6 +113,35 @@ export default function FacturasProveedor() {
           : <DataTable columns={columns} data={data} />
         }
       </div>
+
+      <Modal open={pagoModal} onClose={() => setPagoModal(false)} title="Registrar Pago a Proveedor">
+        {facturaAPagar && (
+          <form onSubmit={confirmarPago} className="flex flex-col gap-4">
+            <div className="bg-gray-50 rounded-lg p-3 text-sm text-gray-700">
+              <p><span className="font-medium">Factura:</span> {facturaAPagar.numero_factura}</p>
+              <p><span className="font-medium">Proveedor:</span> {facturaAPagar.proveedor_nombre}</p>
+              <p><span className="font-medium">Total:</span> {formatGTQ(facturaAPagar.total)}</p>
+            </div>
+            <FormField label="N° de documento de pago" required>
+              <Input
+                value={numDocumento}
+                onChange={(e) => setNumDocumento(e.target.value)}
+                placeholder="Cheque, transferencia, recibo..."
+                required
+                autoFocus
+              />
+            </FormField>
+            <div className="flex gap-3 justify-end pt-1">
+              <Button type="button" variant="ghost" onClick={() => setPagoModal(false)}>
+                Cancelar
+              </Button>
+              <Button type="submit" loading={pagarMut.isPending}>
+                Confirmar pago
+              </Button>
+            </div>
+          </form>
+        )}
+      </Modal>
     </div>
   )
 }

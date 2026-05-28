@@ -1,3 +1,4 @@
+import logging
 import uuid
 import secrets
 import io
@@ -16,7 +17,9 @@ from app.services.email import send_password_reset_email
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 ROLE_ADMIN = ("admin",)
+logger = logging.getLogger(__name__)
 pwd_ctx = CryptContext(schemes=["bcrypt"], deprecated="auto")
+_SQL_DBS = ("sqlserver", "postgres")
 
 
 class UsuarioIn(BaseModel):
@@ -153,54 +156,71 @@ def listar_productos(payload=Depends(require_role(*ROLE_ADMIN))):
 @router.post("/productos", status_code=201)
 def crear_producto(data: ProductoIn, payload=Depends(require_role(*ROLE_ADMIN))):
     pid = str(uuid.uuid4())
-    db_choice = payload.get("db", "sqlserver")
-    if db_choice == "mongo":
-        mdb = get_mongo_db()
-        mdb.productos.insert_one({
+    now = datetime.utcnow()
+
+    for target in _SQL_DBS:
+        try:
+            with get_conn(target) as db:
+                cursor = db.cursor()
+                cursor.execute("""
+                    INSERT INTO productos (id, codigo, nombre, descripcion, tipo, unidad_medida, precio_venta, stock_minimo, created_by)
+                    VALUES (?,?,?,?,?,?,?,?,?)
+                """, (pid, data.codigo, data.nombre, data.descripcion, data.tipo,
+                      data.unidad_medida, data.precio_venta, data.stock_minimo, payload["sub"]))
+                db.commit()
+        except Exception as e:
+            logger.error(f"crear_producto [{target}]: {e}")
+
+    try:
+        get_mongo_db().productos.insert_one({
             "_id": pid, "codigo": data.codigo, "nombre": data.nombre,
             "descripcion": data.descripcion, "tipo": data.tipo,
             "unidad_medida": data.unidad_medida, "precio_venta": data.precio_venta,
             "stock_actual": None, "stock_minimo": data.stock_minimo,
-            "created_by": payload["sub"], "created_at": datetime.utcnow(), "is_active": True,
+            "created_by": payload["sub"], "created_at": now, "is_active": True,
         })
-        return {"id": pid, "nombre": data.nombre}
-    with get_conn(db_choice) as db:
-        cursor = db.cursor()
-        cursor.execute("""
-            INSERT INTO productos (id, codigo, nombre, descripcion, tipo, unidad_medida, precio_venta, stock_minimo, created_by)
-            VALUES (?,?,?,?,?,?,?,?,?)
-        """, (pid, data.codigo, data.nombre, data.descripcion, data.tipo,
-              data.unidad_medida, data.precio_venta, data.stock_minimo, payload["sub"]))
-        db.commit()
+    except Exception as e:
+        logger.error(f"crear_producto [mongo]: {e}")
+
     return {"id": pid, "nombre": data.nombre}
 
 
 @router.patch("/productos/{pid}")
 def editar_producto(pid: str, data: ProductoIn, payload=Depends(require_role(*ROLE_ADMIN))):
-    db_choice = payload.get("db", "sqlserver")
-    if db_choice == "mongo":
-        mdb = get_mongo_db()
-        result = mdb.productos.update_one(
+    now = datetime.utcnow()
+    found = False
+
+    for target in _SQL_DBS:
+        try:
+            with get_conn(target) as db:
+                cursor = db.cursor()
+                cursor.execute("""
+                    UPDATE productos SET codigo=?, nombre=?, descripcion=?, tipo=?,
+                      unidad_medida=?, precio_venta=?, stock_minimo=?, updated_at=GETDATE()
+                    WHERE id=?
+                """, (data.codigo, data.nombre, data.descripcion, data.tipo,
+                      data.unidad_medida, data.precio_venta, data.stock_minimo, pid))
+                if cursor.rowcount > 0:
+                    found = True
+                db.commit()
+        except Exception as e:
+            logger.error(f"editar_producto [{target}]: {e}")
+
+    try:
+        result = get_mongo_db().productos.update_one(
             {"_id": pid},
             {"$set": {"codigo": data.codigo, "nombre": data.nombre,
                       "descripcion": data.descripcion, "tipo": data.tipo,
                       "unidad_medida": data.unidad_medida, "precio_venta": data.precio_venta,
-                      "stock_minimo": data.stock_minimo, "updated_at": datetime.utcnow()}},
+                      "stock_minimo": data.stock_minimo, "updated_at": now}},
         )
-        if result.matched_count == 0:
-            raise HTTPException(404, "Producto no encontrado")
-        return {"message": "Producto actualizado"}
-    with get_conn(db_choice) as db:
-        cursor = db.cursor()
-        cursor.execute("""
-            UPDATE productos SET codigo=?, nombre=?, descripcion=?, tipo=?,
-              unidad_medida=?, precio_venta=?, stock_minimo=?, updated_at=GETDATE()
-            WHERE id=?
-        """, (data.codigo, data.nombre, data.descripcion, data.tipo,
-              data.unidad_medida, data.precio_venta, data.stock_minimo, pid))
-        if cursor.rowcount == 0:
-            raise HTTPException(404, "Producto no encontrado")
-        db.commit()
+        if result.matched_count > 0:
+            found = True
+    except Exception as e:
+        logger.error(f"editar_producto [mongo]: {e}")
+
+    if not found:
+        raise HTTPException(404, "Producto no encontrado")
     return {"message": "Producto actualizado"}
 
 
@@ -216,55 +236,59 @@ async def importar_csv(file: UploadFile = File(...), payload=Depends(require_rol
     if not required.issubset(df.columns):
         raise HTTPException(400, f"El CSV debe tener las columnas: {', '.join(required)}")
 
-    db_choice = payload.get("db", "sqlserver")
     imported, errors = 0, []
+    now = datetime.utcnow()
 
-    if db_choice == "mongo":
-        mdb = get_mongo_db()
-        for _, row in df.iterrows():
+    for _, row in df.iterrows():
+        codigo = str(row["codigo"])
+        nombre = row["nombre"]
+        tipo = row["tipo"]
+        unidad = row["unidad_medida"]
+        precio = float(row["precio_venta"])
+
+        row_ok = False
+        for target in _SQL_DBS:
             try:
-                mdb.productos.update_one(
-                    {"codigo": str(row["codigo"])},
-                    {"$set": {
-                        "nombre": row["nombre"], "tipo": row["tipo"],
-                        "unidad_medida": row["unidad_medida"],
-                        "precio_venta": float(row["precio_venta"]),
-                        "updated_at": datetime.utcnow(),
-                    },
-                     "$setOnInsert": {
-                        "_id": str(uuid.uuid4()), "codigo": str(row["codigo"]),
-                        "descripcion": None, "stock_actual": None, "stock_minimo": None,
-                        "is_active": True, "created_by": payload["sub"],
-                        "created_at": datetime.utcnow(),
-                    }},
-                    upsert=True,
-                )
-                imported += 1
-            except Exception as e:
-                errors.append({"fila": row.get("codigo", "?"), "error": str(e)})
-    else:
-        with get_conn(db_choice) as db:
-            cursor = db.cursor()
-            for _, row in df.iterrows():
-                try:
-                    cursor.execute("SELECT id FROM productos WHERE codigo=?", (str(row["codigo"]),))
+                with get_conn(target) as db:
+                    cursor = db.cursor()
+                    cursor.execute("SELECT id FROM productos WHERE codigo=?", (codigo,))
                     existing = cursor.fetchone()
                     if existing:
                         cursor.execute(
                             "UPDATE productos SET nombre=?, precio_venta=?, updated_at=GETDATE() WHERE codigo=?",
-                            (row["nombre"], float(row["precio_venta"]), str(row["codigo"])),
+                            (nombre, precio, codigo),
                         )
                     else:
                         pid = str(uuid.uuid4())
                         cursor.execute("""
                             INSERT INTO productos (id, codigo, nombre, tipo, unidad_medida, precio_venta, created_by)
                             VALUES (?,?,?,?,?,?,?)
-                        """, (pid, str(row["codigo"]), row["nombre"], row["tipo"],
-                              row["unidad_medida"], float(row["precio_venta"]), payload["sub"]))
-                    imported += 1
-                except Exception as e:
-                    errors.append({"fila": row.get("codigo", "?"), "error": str(e)})
-            db.commit()
+                        """, (pid, codigo, nombre, tipo, unidad, precio, payload["sub"]))
+                    db.commit()
+                    row_ok = True
+            except Exception as e:
+                logger.error(f"importar_csv [{target}] fila {codigo}: {e}")
+
+        try:
+            get_mongo_db().productos.update_one(
+                {"codigo": codigo},
+                {"$set": {"nombre": nombre, "tipo": tipo, "unidad_medida": unidad,
+                           "precio_venta": precio, "updated_at": now},
+                 "$setOnInsert": {
+                    "_id": str(uuid.uuid4()), "codigo": codigo,
+                    "descripcion": None, "stock_actual": None, "stock_minimo": None,
+                    "is_active": True, "created_by": payload["sub"], "created_at": now,
+                }},
+                upsert=True,
+            )
+            row_ok = True
+        except Exception as e:
+            logger.error(f"importar_csv [mongo] fila {codigo}: {e}")
+
+        if row_ok:
+            imported += 1
+        else:
+            errors.append({"fila": codigo, "error": "Falló en todas las BDs"})
 
     return {"importados": imported, "errores": errors}
 
