@@ -2,7 +2,11 @@ import re
 import logging
 from contextlib import contextmanager
 
-import pyodbc
+try:
+    import pyodbc
+except ImportError:
+    pyodbc = None
+
 import psycopg2
 import pymongo
 import pymongo.database
@@ -115,6 +119,8 @@ class _UnifiedConn:
 def get_conn(db_choice: str = "sqlserver"):
     """SQL context manager for 'sqlserver' (Azure) or 'postgres' (Neon cloud)."""
     if db_choice == "sqlserver":
+        if pyodbc is None:
+            raise RuntimeError("pyodbc no está instalado — no se puede conectar a SQL Server")
         raw = pyodbc.connect(settings.SQLSERVER_DSN, timeout=_CONN_TIMEOUT)
         dialect = "sqlserver"
     elif db_choice == "postgres":
